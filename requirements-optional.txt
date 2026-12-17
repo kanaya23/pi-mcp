@@ -1,0 +1,3 @@
+# Optional: speeds up cross-platform screenshots and auto-resizes large images to JPEG.
+# Pi-MCP runs with ZERO external packages if you skip this (Windows uses native .NET capture).
+pillow>=10.0.0
