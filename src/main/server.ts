@@ -1,0 +1,761 @@
+import crypto from "node:crypto";
+import http from "node:http";
+import type { ActivityEntry, ActivityOutcome } from "../shared/types";
+import { Config } from "./config";
+import { OAuthStore } from "./oauth";
+import { ApprovalManager, evaluateToolCall } from "./security";
+import { SkillRegistry } from "./skills";
+import { PiToolset } from "./tools";
+
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const SERVER_VERSION = "2.0.0";
+
+function tsNow(): string {
+  const d = new Date();
+  return d.toTimeString().slice(0, 8);
+}
+
+function summarizeArgs(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === "bash") return String(args.command ?? "").slice(0, 100);
+  if (toolName === "skill") return `/${String(args.name ?? "").replace(/^\/+/, "")}`;
+  if (toolName === "establish") return "Initialize AGY context & skills";
+  if (args.path) return String(args.path);
+  if (args.pattern) return String(args.pattern);
+  return JSON.stringify(args).slice(0, 90);
+}
+
+function parseBasicAuth(authHeader: string): [string, string] | null {
+  if (!authHeader.startsWith("Basic ")) return null;
+  try {
+    const decoded = Buffer.from(authHeader.slice(6).trim(), "base64").toString("utf-8");
+    const idx = decoded.indexOf(":");
+    if (idx < 0) return null;
+    return [decoded.slice(0, idx), decoded.slice(idx + 1)];
+  } catch {
+    return null;
+  }
+}
+
+function readRequestBody(req: http.IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", () => resolve(Buffer.concat(chunks)));
+    req.on("aborted", () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+export class PiMCPServer {
+  public readonly config: Config;
+  public readonly oauth: OAuthStore;
+  public readonly skills: SkillRegistry;
+  public readonly toolset: PiToolset;
+  public readonly approvals: ApprovalManager;
+
+  public workspaceEpoch = 1;
+  private readonly sessions = new Set<string>();
+  private readonly establishedSessions = new Map<string, number>();
+  private readonly activities: ActivityEntry[] = [];
+  private readonly httpServer: http.Server;
+  private readonly onActivityChange?: () => void;
+
+  constructor(opts: {
+    config: Config;
+    skills: SkillRegistry;
+    approvals: ApprovalManager;
+    onActivityChange?: () => void;
+  }) {
+    this.config = opts.config;
+    this.skills = opts.skills;
+    this.approvals = opts.approvals;
+    this.oauth = new OAuthStore(this.config);
+    this.toolset = new PiToolset(this.config, this.skills);
+    this.onActivityChange = opts.onActivityChange;
+
+    this.httpServer = http.createServer((req, res) => {
+      this._handleRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          this._sendJson(req, res, 500, {
+            error: "internal_error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+    });
+
+    // Suppress benign client aborts / TCP resets (Tailscale Funnel keep-alive drops)
+    this.httpServer.on("connection", (socket) => {
+      socket.on("error", () => undefined);
+    });
+    this.httpServer.on("clientError", (_err, socket) => {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    });
+  }
+
+  public start(): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const onErr = (err: Error) => reject(err);
+      this.httpServer.once("error", onErr);
+      this.httpServer.listen(this.config.port, this.config.host, () => {
+        this.httpServer.off("error", onErr);
+        const addr = this.httpServer.address();
+        const boundPort = typeof addr === "object" && addr ? addr.port : this.config.port;
+        this.config.port = boundPort;
+        resolve(boundPort);
+      });
+    });
+  }
+
+  public stop(): Promise<void> {
+    this.approvals.cancelAll("Pi-MCP Mediator stopped.");
+    return new Promise((resolve) => {
+      this.httpServer.close(() => resolve());
+      this.httpServer.closeAllConnections?.();
+    });
+  }
+
+  public bumpWorkspaceEpoch(): number {
+    this.workspaceEpoch += 1;
+    this.establishedSessions.clear();
+    return this.workspaceEpoch;
+  }
+
+  public listActivities(): ActivityEntry[] {
+    return [...this.activities];
+  }
+
+  public clearActivities(): void {
+    this.activities.length = 0;
+    this.onActivityChange?.();
+  }
+
+  private _recordActivity(entry: ActivityEntry): void {
+    this.activities.unshift(entry);
+    if (this.activities.length > 200) {
+      this.activities.length = 200;
+    }
+    this.onActivityChange?.();
+  }
+
+  private _updateActivity(id: string, patch: Partial<ActivityEntry>): void {
+    const found = this.activities.find((a) => a.id === id);
+    if (found) {
+      Object.assign(found, patch);
+      this.onActivityChange?.();
+    }
+  }
+
+  private _publicOrigin(req: http.IncomingMessage): string {
+    if (this.config.publicUrl) {
+      return this.config.publicUrl.replace(/\/+$/, "");
+    }
+    const xfProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() || "http";
+    const xfHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+    const host = xfHost || req.headers.host || `${this.config.host}:${this.config.port}`;
+    return `${xfProto}://${host}`;
+  }
+
+  private _corsHeaders(req: http.IncomingMessage): Record<string, string> {
+    const origin = req.headers.origin || "*";
+    return {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers":
+        "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, Accept",
+      "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
+      "Access-Control-Max-Age": "86400",
+    };
+  }
+
+  private _sendBytes(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    status: number,
+    body: Buffer | string,
+    contentType: string,
+    extraHeaders?: Record<string, string>,
+  ): void {
+    if (res.destroyed || res.writableEnded) return;
+    const buf = typeof body === "string" ? Buffer.from(body, "utf-8") : body;
+    const headers: Record<string, string> = {
+      ...this._corsHeaders(req),
+      "Content-Type": contentType,
+      "Content-Length": String(buf.length),
+      ...extraHeaders,
+    };
+    try {
+      res.writeHead(status, headers);
+      res.end(req.method === "HEAD" ? undefined : buf);
+    } catch {
+      // ignore client socket close
+    }
+  }
+
+  private _sendJson(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    status: number,
+    payload: unknown,
+    extraHeaders?: Record<string, string>,
+  ): void {
+    this._sendBytes(
+      req,
+      res,
+      status,
+      JSON.stringify(payload),
+      "application/json; charset=utf-8",
+      extraHeaders,
+    );
+  }
+
+  private _requireAuth(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+    const authHeader = String(req.headers.authorization || "");
+    if (this.oauth.validateBearer(authHeader)) {
+      return true;
+    }
+    const origin = this._publicOrigin(req);
+    const wwwAuth = `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource", scope="mcp:tools"`;
+    this._sendJson(
+      req,
+      res,
+      401,
+      { error: "unauthorized", message: "Valid Bearer token required." },
+      { "WWW-Authenticate": wwwAuth, Connection: "close" },
+    );
+    return false;
+  }
+
+  private async _handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    res.on("error", () => undefined);
+
+    const parsed = new URL(req.url || "/", "http://localhost");
+    const pathname = parsed.pathname;
+    const origin = this._publicOrigin(req);
+
+    if (req.method === "OPTIONS") {
+      this._sendBytes(req, res, 204, Buffer.alloc(0), "text/plain");
+      return;
+    }
+
+    if (req.method === "HEAD") {
+      if (pathname === "/mcp") {
+        if (!this.oauth.validateBearer(String(req.headers.authorization || ""))) {
+          const wwwAuth = `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource", scope="mcp:tools"`;
+          this._sendBytes(req, res, 401, Buffer.alloc(0), "application/json", {
+            "WWW-Authenticate": wwwAuth,
+          });
+          return;
+        }
+        this._sendBytes(req, res, 200, Buffer.alloc(0), "application/json");
+        return;
+      }
+      this._sendBytes(req, res, 200, Buffer.alloc(0), "text/plain");
+      return;
+    }
+
+    if (req.method === "GET") {
+      if (pathname === "/" || pathname === "/health") {
+        this._sendJson(req, res, 200, {
+          name: "pi-mcp",
+          version: SERVER_VERSION,
+          status: "ok",
+          mcp_url: `${origin}/mcp`,
+          auth_mode: this.config.authMode,
+          security_mode: this.config.securityMode,
+          unrestricted: this.config.unrestricted,
+          workspace_epoch: this.workspaceEpoch,
+          tools: this.toolset.listTools().map((t) => t.name),
+          skills: this.skills.listSkills().map((s) => s.name),
+        });
+        return;
+      }
+
+      if (
+        pathname === "/.well-known/oauth-protected-resource" ||
+        pathname === "/.well-known/oauth-protected-resource/mcp"
+      ) {
+        this._sendJson(req, res, 200, this.oauth.protectedResourceMetadata(origin));
+        return;
+      }
+
+      if (
+        pathname === "/.well-known/oauth-authorization-server" ||
+        pathname === "/.well-known/openid-configuration"
+      ) {
+        this._sendJson(req, res, 200, this.oauth.authorizationServerMetadata(origin));
+        return;
+      }
+
+      if (pathname === "/oauth/authorize") {
+        const qs: Record<string, string> = {};
+        parsed.searchParams.forEach((v, k) => {
+          qs[k] = v;
+        });
+        const page = this.oauth.renderConsentPage(qs);
+        this._sendBytes(req, res, 200, page, "text/html; charset=utf-8");
+        return;
+      }
+
+      if (pathname === "/mcp") {
+        if (!this._requireAuth(req, res)) return;
+        const accept = String(req.headers.accept || "");
+        if (!accept.includes("text/event-stream")) {
+          this._sendJson(req, res, 405, {
+            error: "Use POST /mcp for JSON-RPC requests or Accept: text/event-stream for SSE.",
+          });
+          return;
+        }
+        res.writeHead(200, {
+          ...this._corsHeaders(req),
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        const ping = setInterval(() => {
+          if (res.destroyed || res.writableEnded) {
+            clearInterval(ping);
+            return;
+          }
+          try {
+            res.write(": ping\n\n");
+          } catch {
+            clearInterval(ping);
+          }
+        }, 15_000);
+        ping.unref();
+        req.on("close", () => clearInterval(ping));
+        res.on("close", () => clearInterval(ping));
+        return;
+      }
+
+      this._sendJson(req, res, 404, { error: `Not found: ${pathname}` });
+      return;
+    }
+
+    if (req.method === "DELETE") {
+      if (pathname === "/mcp") {
+        if (!this._requireAuth(req, res)) return;
+        const sid = String(req.headers["mcp-session-id"] || "");
+        if (sid) {
+          this.sessions.delete(sid);
+          this.establishedSessions.delete(sid);
+        }
+        this._sendBytes(req, res, 204, Buffer.alloc(0), "text/plain");
+        return;
+      }
+      this._sendJson(req, res, 404, { error: `Not found: ${pathname}` });
+      return;
+    }
+
+    if (req.method === "POST") {
+      if (pathname === "/oauth/register") {
+        const raw = (await readRequestBody(req)).toString("utf-8") || "{}";
+        let body: Record<string, unknown>;
+        try {
+          body = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          this._sendJson(req, res, 400, { error: "invalid_client_metadata" });
+          return;
+        }
+        const reg = this.oauth.registerClient(body);
+        this._sendJson(req, res, 201, reg);
+        return;
+      }
+
+      if (pathname === "/oauth/authorize") {
+        const raw = (await readRequestBody(req)).toString("utf-8");
+        const sp = new URLSearchParams(raw);
+        const form: Record<string, string> = {};
+        sp.forEach((v, k) => {
+          form[k] = v;
+        });
+        const redirectUri = form.redirect_uri || "";
+        const state = form.state || "";
+        const decision = form.decision || "deny";
+
+        if (decision !== "approve") {
+          if (redirectUri) {
+            const loc = this.oauth.buildRedirectUrl(redirectUri, {
+              error: "access_denied",
+              state,
+            });
+            this._sendBytes(req, res, 302, Buffer.alloc(0), "text/plain", { Location: loc });
+          } else {
+            this._sendJson(req, res, 403, { error: "access_denied" });
+          }
+          return;
+        }
+
+        if (!this.oauth.verifyAdminPassword(form.password || "")) {
+          const page = this.oauth.renderConsentPage(
+            form,
+            "Incorrect passphrase. Check Pi-MCP Settings.",
+          );
+          this._sendBytes(req, res, 200, page, "text/html; charset=utf-8");
+          return;
+        }
+
+        const code = this.oauth.issueAuthCode(form);
+        const loc = this.oauth.buildRedirectUrl(redirectUri, { code, state });
+        this._sendBytes(req, res, 302, Buffer.alloc(0), "text/plain", { Location: loc });
+        return;
+      }
+
+      if (pathname === "/oauth/token") {
+        const raw = (await readRequestBody(req)).toString("utf-8");
+        const ctype = String(req.headers["content-type"] || "");
+        const form: Record<string, string> = {};
+        if (ctype.includes("application/json")) {
+          try {
+            const parsedJson = JSON.parse(raw || "{}") as Record<string, unknown>;
+            for (const [k, v] of Object.entries(parsedJson)) {
+              form[k] = String(v);
+            }
+          } catch {
+            // empty form
+          }
+        } else {
+          const sp = new URLSearchParams(raw);
+          sp.forEach((v, k) => {
+            form[k] = v;
+          });
+        }
+        const [status, payload] = this.oauth.exchangeToken(
+          form,
+          parseBasicAuth(String(req.headers.authorization || "")),
+        );
+        this._sendJson(req, res, status, payload, {
+          "Cache-Control": "no-store",
+          Pragma: "no-cache",
+        });
+        return;
+      }
+
+      if (pathname === "/mcp") {
+        if (!this._requireAuth(req, res)) return;
+        await this._handleMcpPost(req, res);
+        return;
+      }
+
+      this._sendJson(req, res, 404, { error: `Not found: ${pathname}` });
+      return;
+    }
+
+    this._sendJson(req, res, 405, { error: `Method not allowed: ${req.method}` });
+  }
+
+  private async _handleMcpPost(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const raw = (await readRequestBody(req)).toString("utf-8");
+    let payload: unknown;
+    try {
+      payload = JSON.parse(raw);
+    } catch (err: unknown) {
+      this._sendJson(req, res, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32700,
+          message: `Parse error: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      });
+      return;
+    }
+
+    const sessionId = String(req.headers["mcp-session-id"] || "").trim() || "default-session";
+
+    if (Array.isArray(payload)) {
+      const responses: unknown[] = [];
+      const extraHeaders: Record<string, string> = {};
+      for (const item of payload) {
+        const { response, headers } = await this._dispatchRpc(
+          item as Record<string, unknown>,
+          sessionId,
+        );
+        Object.assign(extraHeaders, headers);
+        if (response !== null) responses.push(response);
+      }
+      if (responses.length === 0) {
+        this._sendBytes(req, res, 202, Buffer.alloc(0), "text/plain", extraHeaders);
+      } else {
+        this._sendJson(req, res, 200, responses, extraHeaders);
+      }
+      return;
+    }
+
+    if (!payload || typeof payload !== "object") {
+      this._sendJson(req, res, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request" },
+      });
+      return;
+    }
+
+    const { response, headers } = await this._dispatchRpc(
+      payload as Record<string, unknown>,
+      sessionId,
+    );
+    if (response === null) {
+      this._sendBytes(req, res, 202, Buffer.alloc(0), "text/plain", headers);
+    } else {
+      this._sendJson(req, res, 200, response, headers);
+    }
+  }
+
+  private async _dispatchRpc(
+    rpc: Record<string, unknown>,
+    sessionKey: string,
+  ): Promise<{ response: Record<string, unknown> | null; headers: Record<string, string> }> {
+    const method = String(rpc.method || "");
+    const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<string, unknown>;
+    const reqId = rpc.id;
+    const isNotification = !("id" in rpc);
+    const headers: Record<string, string> = {};
+
+    if (method === "notifications/initialized") {
+      return { response: null, headers };
+    }
+
+    if (method === "ping") {
+      return { response: { jsonrpc: "2.0", id: reqId, result: {} }, headers };
+    }
+
+    if (method === "initialize") {
+      const clientVer = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
+      const negotiated = SUPPORTED_PROTOCOL_VERSIONS.includes(clientVer)
+        ? clientVer
+        : SUPPORTED_PROTOCOL_VERSIONS[0];
+      const newSid = crypto.randomBytes(16).toString("hex");
+      this.sessions.add(newSid);
+      this.establishedSessions.delete("default-session");
+      headers["Mcp-Session-Id"] = newSid;
+
+      const result = {
+        protocolVersion: negotiated,
+        capabilities: {
+          tools: { listChanged: true },
+          prompts: { listChanged: true },
+          resources: { listChanged: false },
+        },
+        serverInfo: {
+          name: "pi-mcp",
+          version: SERVER_VERSION,
+        },
+        instructions: this.toolset.getSystemInstructions(),
+      };
+      return {
+        response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result },
+        headers,
+      };
+    }
+
+    if (method === "tools/list") {
+      return {
+        response: isNotification
+          ? null
+          : { jsonrpc: "2.0", id: reqId, result: { tools: this.toolset.listTools() } },
+        headers,
+      };
+    }
+
+    if (method === "tools/call") {
+      const toolName = String(params.name || "");
+      const toolArgs =
+        params.arguments && typeof params.arguments === "object"
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      const actId = crypto.randomBytes(6).toString("hex");
+      const started = Date.now();
+      const summary = summarizeArgs(toolName, toolArgs);
+
+      this._recordActivity({
+        id: actId,
+        timestamp: tsNow(),
+        toolName,
+        summary,
+        argsJson: JSON.stringify(toolArgs, null, 2),
+        outcome: "pending",
+      });
+
+      // 1. Strict Establish Gate per session + workspace epoch
+      const sessionEpoch = this.establishedSessions.get(sessionKey);
+      if (toolName !== "establish" && sessionEpoch !== this.workspaceEpoch) {
+        const msg =
+          `Session not established for current workspace (${this.config.rootDir}, epoch ${this.workspaceEpoch}). ` +
+          "Call `establish` with `{}` first to receive Antigravity global directives, workspace context, and registered `/skill` CLI commands before calling any other tool.";
+        this._updateActivity(actId, {
+          outcome: "blocked",
+          durationMs: Date.now() - started,
+          detail: "Blocked until establish() runs for the current session/workspace.",
+        });
+        return {
+          response: isNotification
+            ? null
+            : {
+                jsonrpc: "2.0",
+                id: reqId,
+                result: {
+                  isError: true,
+                  content: [{ type: "text", text: msg }],
+                },
+              },
+          headers,
+        };
+      }
+
+      // 2. Security mode policy evaluation
+      const evaluation = evaluateToolCall(toolName, toolArgs, {
+        securityMode: this.config.securityMode,
+        rootDir: this.config.rootDir,
+        unrestricted: this.config.unrestricted,
+      });
+
+      if (evaluation.action === "ask") {
+        const decision = await this.approvals.requestApproval(
+          toolName,
+          toolArgs,
+          evaluation.riskLevel || "review",
+          evaluation.reason || "User confirmation required.",
+          evaluation.summary || summary,
+        );
+        if (!decision.approved) {
+          const reasonMsg = decision.note
+            ? `Denied by user in Pi-MCP Mediator: ${decision.note}`
+            : "Denied by user in Pi-MCP Mediator.";
+          this._updateActivity(actId, {
+            outcome: "denied",
+            durationMs: Date.now() - started,
+            detail: reasonMsg,
+          });
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: "2.0",
+                  id: reqId,
+                  result: {
+                    isError: true,
+                    content: [{ type: "text", text: reasonMsg }],
+                  },
+                },
+            headers,
+          };
+        }
+      }
+
+      // 3. Execute tool
+      const result = await this.toolset.callTool(toolName, toolArgs, {
+        workspaceEpoch: this.workspaceEpoch,
+      });
+
+      if (toolName === "establish" && !result.isError) {
+        this.establishedSessions.set(sessionKey, this.workspaceEpoch);
+      }
+
+      const outcome: ActivityOutcome = result.isError ? "error" : "ok";
+      const firstText = result.content.find((c) => c.type === "text")?.text;
+      this._updateActivity(actId, {
+        outcome,
+        durationMs: Date.now() - started,
+        detail: firstText ? firstText.slice(0, 600) : undefined,
+      });
+
+      return {
+        response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result },
+        headers,
+      };
+    }
+
+    if (method === "prompts/list") {
+      this.skills.refresh(this.config.rootDir, this.config.includeGlobalAgentsSkills);
+      const prompts = [
+        {
+          name: "pi-harness",
+          description: "Establish session context and load Antigravity directives.",
+        },
+        ...this.skills.listSkills().map((s) => ({
+          name: s.name,
+          description: s.description || `Load /${s.name} CLI skill instructions`,
+        })),
+      ];
+      return {
+        response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result: { prompts } },
+        headers,
+      };
+    }
+
+    if (method === "prompts/get") {
+      const name = String(params.name || "");
+      if (name === "pi-harness") {
+        const result = {
+          description: "Pi-MCP Antigravity local agent harness prompt",
+          messages: [
+            {
+              role: "user",
+              content: { type: "text", text: this.toolset.getSystemInstructions() },
+            },
+          ],
+        };
+        return {
+          response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result },
+          headers,
+        };
+      }
+
+      const skillDoc = this.skills.readSkill(name);
+      if (skillDoc) {
+        const result = {
+          description: skillDoc.description || `Skill /${skillDoc.name}`,
+          messages: [
+            {
+              role: "user",
+              content: {
+                type: "text",
+                text: `Activate the /${skillDoc.name} skill (from ${skillDoc.skillPath}). Follow these CLI-first instructions:\n\n${skillDoc.content}`,
+              },
+            },
+          ],
+        };
+        return {
+          response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result },
+          headers,
+        };
+      }
+
+      return {
+        response: isNotification
+          ? null
+          : {
+              jsonrpc: "2.0",
+              id: reqId,
+              error: { code: -32602, message: `Unknown prompt: ${name}` },
+            },
+        headers,
+      };
+    }
+
+    if (method === "resources/list") {
+      return {
+        response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result: { resources: [] } },
+        headers,
+      };
+    }
+
+    if (isNotification) {
+      return { response: null, headers };
+    }
+
+    return {
+      response: {
+        jsonrpc: "2.0",
+        id: reqId,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      },
+      headers,
+    };
+  }
+}
