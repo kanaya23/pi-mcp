@@ -97,7 +97,7 @@
         </div>
 
         <div class="tab-actions">
-          <button id="clear-activity-btn" class="text-btn" type="button" hidden>Clear</button>
+          <button id="new-session-btn" class="text-btn" type="button" hidden>New Session</button>
           <input id="skill-search-input" class="search-input" type="search" placeholder="Filter skills (/web-xray, ce...)" aria-label="Filter skills" hidden />
         </div>
       </div>
@@ -166,7 +166,10 @@
 
         <div class="inline-row">
           <button id="toggle-secrets-btn" class="text-btn" type="button">Reveal credentials</button>
-          <button id="rearm-establish-btn" class="tonal-btn" type="button">Re-arm establish gate</button>
+          <div style="display:flex;gap:8px;">
+            <button id="open-logs-btn" class="text-btn" type="button">Open logs</button>
+            <button id="rearm-establish-btn" class="tonal-btn" type="button">New Session</button>
+          </div>
         </div>
 
         <hr class="divider" />

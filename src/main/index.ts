@@ -8,6 +8,7 @@ import {
   nativeImage,
   nativeTheme,
   Notification,
+  shell,
   Tray,
 } from "electron";
 import path from "node:path";
@@ -19,6 +20,7 @@ import type {
   TunnelState,
 } from "../shared/types";
 import { Config } from "./config";
+import { FlightRecorder } from "./flight_recorder";
 import { ApprovalManager } from "./security";
 import { PiMCPServer } from "./server";
 import { SkillRegistry } from "./skills";
@@ -35,6 +37,9 @@ let tunnelState: TunnelState = "stopped";
 let tunnelError = "";
 
 const config = new Config({ port: 3847 });
+const recorder = new FlightRecorder(path.join(config.dataDir, "logs"));
+recorder.installCrashHooks(false);
+
 const skills = new SkillRegistry({
   workspaceRoot: config.rootDir,
   includeGlobalAgentsSkills: config.includeGlobalAgentsSkills,
@@ -49,6 +54,7 @@ const mcpServer = new PiMCPServer({
   config,
   skills,
   approvals,
+  recorder,
   onActivityChange: () => emitState(),
 });
 
@@ -76,6 +82,8 @@ function buildState(): MediatorState {
     tunnelError,
     publicUrl: config.publicUrl,
     workspaceEpoch: mcpServer.workspaceEpoch,
+    sessionEstablished: mcpServer.sessionEstablished,
+    logsDir: recorder.logsDir,
     skills: skills.listSkills(),
     pendingApprovals: approvals.listPending(),
     activities: mcpServer.listActivities(),
@@ -361,8 +369,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle("pi:startFunnel", () => startFunnelFlow());
   ipcMain.handle("pi:stopFunnel", () => stopFunnelFlow());
 
-  ipcMain.handle("pi:rearmEstablishGate", () => {
-    mcpServer.bumpWorkspaceEpoch();
+  ipcMain.handle("pi:newSession", () => {
+    mcpServer.resetSession();
     emitState();
     return buildState();
   });
@@ -377,9 +385,8 @@ function registerIpcHandlers(): void {
     return skills.readSkill(name);
   });
 
-  ipcMain.handle("pi:clearActivities", () => {
-    mcpServer.clearActivities();
-    return buildState();
+  ipcMain.handle("pi:openLogsFolder", async () => {
+    await shell.openPath(recorder.logsDir);
   });
 
   ipcMain.handle("pi:copyText", (_e, text: string) => {

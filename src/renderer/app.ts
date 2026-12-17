@@ -47,7 +47,7 @@ const el = {
   panelActivity: document.getElementById("panel-activity") as HTMLElement,
   panelSkills: document.getElementById("panel-skills") as HTMLElement,
   skillsCount: document.getElementById("skills-count") as HTMLSpanElement,
-  clearActivityBtn: document.getElementById("clear-activity-btn") as HTMLButtonElement,
+  newSessionBtn: document.getElementById("new-session-btn") as HTMLButtonElement,
   skillSearchInput: document.getElementById("skill-search-input") as HTMLInputElement,
   activityList: document.getElementById("activity-list") as HTMLDivElement,
   skillsList: document.getElementById("skills-list") as HTMLDivElement,
@@ -55,6 +55,7 @@ const el = {
   settingsCloseBtn: document.getElementById("settings-close-btn") as HTMLButtonElement,
   settingsDoneBtn: document.getElementById("settings-done-btn") as HTMLButtonElement,
   toggleSecretsBtn: document.getElementById("toggle-secrets-btn") as HTMLButtonElement,
+  openLogsBtn: document.getElementById("open-logs-btn") as HTMLButtonElement,
   rearmEstablishBtn: document.getElementById("rearm-establish-btn") as HTMLButtonElement,
   optGlobalSkills: document.getElementById("opt-global-skills") as HTMLInputElement,
   optAutoFunnel: document.getElementById("opt-auto-funnel") as HTMLInputElement,
@@ -237,8 +238,8 @@ function updateApprovalTimers(approvals: ApprovalRequest[]): void {
   }
 }
 
-function renderActivities(activities: ActivityEntry[]): void {
-  el.clearActivityBtn.hidden = activeTab !== "activity" || activities.length === 0;
+function renderActivities(activities: ActivityEntry[], sessionEstablished: boolean): void {
+  el.newSessionBtn.hidden = activeTab !== "activity" || (!sessionEstablished && activities.length === 0);
   if (activities.length === 0) {
     el.activityList.innerHTML = `<div class="empty-state">No tool calls yet.</div>`;
     return;
@@ -398,7 +399,7 @@ function render(state: MediatorState): void {
   el.securitySummary.textContent = SECURITY_DESCRIPTIONS[state.securityMode];
 
   renderApprovals(state.pendingApprovals);
-  renderActivities(state.activities);
+  renderActivities(state.activities, state.sessionEstablished);
   renderSkills(state.skills);
   renderSettingsValues(state);
 }
@@ -413,7 +414,8 @@ function switchTab(tab: "activity" | "skills"): void {
   el.panelSkills.hidden = tab !== "skills";
   el.skillSearchInput.hidden = tab !== "skills";
   if (currentState) {
-    el.clearActivityBtn.hidden = tab !== "activity" || currentState.activities.length === 0;
+    el.newSessionBtn.hidden =
+      tab !== "activity" || (!currentState.sessionEstablished && currentState.activities.length === 0);
   }
 }
 
@@ -466,8 +468,8 @@ document.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach((btn) => {
 el.tabActivity.addEventListener("click", () => switchTab("activity"));
 el.tabSkills.addEventListener("click", () => switchTab("skills"));
 
-el.clearActivityBtn.addEventListener("click", async () => {
-  render(await window.piMcp.clearActivities());
+el.newSessionBtn.addEventListener("click", async () => {
+  render(await window.piMcp.newSession());
 });
 
 el.skillSearchInput.addEventListener("input", () => {
@@ -488,10 +490,14 @@ el.toggleSecretsBtn.addEventListener("click", () => {
   if (currentState) renderSettingsValues(currentState);
 });
 
+el.openLogsBtn.addEventListener("click", async () => {
+  await window.piMcp.openLogsFolder();
+});
+
 el.rearmEstablishBtn.addEventListener("click", async () => {
   const prev = el.rearmEstablishBtn.textContent;
-  render(await window.piMcp.rearmEstablishGate());
-  el.rearmEstablishBtn.textContent = "Re-armed";
+  render(await window.piMcp.newSession());
+  el.rearmEstablishBtn.textContent = "Reset";
   setTimeout(() => {
     el.rearmEstablishBtn.textContent = prev;
   }, 1500);

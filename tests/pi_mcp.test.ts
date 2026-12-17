@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import zlib from "node:zlib";
 import { Config } from "../src/main/config";
+import { FlightRecorder } from "../src/main/flight_recorder";
 import { ApprovalManager, detectDestructiveBash } from "../src/main/security";
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
@@ -116,6 +117,7 @@ interface Harness {
   config: Config;
   skills: SkillRegistry;
   approvals: ApprovalManager;
+  recorder: FlightRecorder;
   server: PiMCPServer;
   port: number;
   cleanup: () => Promise<void>;
@@ -125,7 +127,6 @@ async function createHarness(opts?: {
   securityMode?: "turbo" | "turbo-guarded" | "request-review";
   includeGlobal?: boolean;
   preseedLegacyFiles?: boolean;
-  establishIdleTtlMs?: number;
 }): Promise<Harness> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-test-"));
   const rootDir = path.join(tmpDir, "workspace");
@@ -224,11 +225,12 @@ async function createHarness(opts?: {
     agentsHome,
   });
   const approvals = new ApprovalManager();
+  const recorder = new FlightRecorder(path.join(dataDir, "logs"));
   const server = new PiMCPServer({
     config,
     skills,
     approvals,
-    establishIdleTtlMs: opts?.establishIdleTtlMs,
+    recorder,
   });
   const port = await server.start();
 
@@ -241,6 +243,7 @@ async function createHarness(opts?: {
     config,
     skills,
     approvals,
+    recorder,
     server,
     port,
     cleanup: async () => {
@@ -393,8 +396,12 @@ test("Establish gate blocks premature tool calls, injects AGY context, and re-ar
     );
     assert.equal(Boolean((okRead.json.result as { isError?: boolean }).isError), false);
 
-    // Multi-worker cloud MCP client sends a fresh initialize (new Mcp-Session-Id) mid-chat:
-    // established state must persist for the same client without re-asking for establish.
+    // Multi-worker cloud MCP client sends a fresh initialize (new Mcp-Session-Id) and DELETE /mcp:
+    // session stays established without re-asking until New Session / resetSession().
+    await httpReq(h.port, "DELETE", "/mcp", undefined, {
+      Authorization: `Bearer ${token}`,
+      "Mcp-Session-Id": sid,
+    });
     const init2 = await rpc(h.port, token, "initialize", {
       protocolVersion: "2025-06-18",
       clientInfo: { name: "gemini-worker-2" },
@@ -411,18 +418,13 @@ test("Establish gate blocks premature tool calls, injects AGY context, and re-ar
       sid2,
     );
     assert.equal(Boolean((okReadSid2.json.result as { isError?: boolean }).isError), false);
+    assert.equal(h.server.sessionEstablished, true);
+    assert.ok(h.server.listActivities().length >= 3);
 
-    const okReadNoSid = await rpc(
-      h.port,
-      token,
-      "tools/call",
-      { name: "find", arguments: { pattern: "*.md" } },
-      6,
-    );
-    assert.equal(Boolean((okReadNoSid.json.result as { isError?: boolean }).isError), false);
-
-    // Re-arming (or workspace switch) bumps epoch and blocks again until establish
-    h.server.bumpWorkspaceEpoch();
+    // New Session clears activity logs and re-arms establish gate
+    h.server.resetSession();
+    assert.equal(h.server.sessionEstablished, false);
+    assert.equal(h.server.listActivities().length, 0);
     const blockedAgain = await rpc(
       h.port,
       token,
@@ -432,39 +434,6 @@ test("Establish gate blocks premature tool calls, injects AGY context, and re-ar
       sid2,
     );
     assert.equal((blockedAgain.json.result as { isError?: boolean }).isError, true);
-  } finally {
-    await h.cleanup();
-  }
-});
-
-test("Establish gate re-arms after idle TTL expiration", async () => {
-  const h = await createHarness({ establishIdleTtlMs: 80 });
-  try {
-    const token = h.config.bearerToken;
-    const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
-    const sid = String(init.headers["mcp-session-id"]);
-    await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 2, sid);
-
-    const okRead = await rpc(
-      h.port,
-      token,
-      "tools/call",
-      { name: "read", arguments: { path: "AGENTS.md" } },
-      3,
-      sid,
-    );
-    assert.equal(Boolean((okRead.json.result as { isError?: boolean }).isError), false);
-
-    await new Promise((r) => setTimeout(r, 120));
-    const expiredRead = await rpc(
-      h.port,
-      token,
-      "tools/call",
-      { name: "read", arguments: { path: "AGENTS.md" } },
-      4,
-      sid,
-    );
-    assert.equal((expiredRead.json.result as { isError?: boolean }).isError, true);
   } finally {
     await h.cleanup();
   }
@@ -726,6 +695,153 @@ test("Core tools (read, find, grep, write, edit, bash &&/||, screenshot) and soc
     const healthAfter = await httpReq(h.port, "GET", "/health");
     assert.equal(healthAfter.status, 200);
     assert.equal((JSON.parse(healthAfter.body.toString("utf-8")) as { status: string }).status, "ok");
+
+    // Infinite Verbosity FlightRecorder captured raw boundary & trace logs
+    assert.equal(fs.existsSync(h.recorder.tier1File), true);
+    const boundaryText = fs.readFileSync(h.recorder.tier1File, "utf-8");
+    assert.match(boundaryText, /"chokePoint":"http_ingress"/);
+    assert.match(boundaryText, /"chokePoint":"shell_exec"/);
+    const crashPath = h.recorder.lockCrashScene("testCrash", new Error("synthetic crash"));
+    assert.equal(fs.existsSync(crashPath), true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and parallel execution", async () => {
+  const h = await createHarness({ securityMode: "turbo-guarded" });
+  try {
+    const token = h.config.bearerToken;
+    const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
+    const sid = String(init.headers["mcp-session-id"]);
+    await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 2, sid);
+
+    // 1. Multiline PowerShell script with variables & quotes (executed via UTF-8 BOM .ps1)
+    const psMultiline = `$target = "${h.rootDir}"\n$items = Get-ChildItem -LiteralPath $target -Force | Select-Object -First 3\n$items.Name`;
+    const psRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "bash", arguments: { command: psMultiline } },
+      3,
+      sid,
+    );
+    assert.equal(Boolean((psRes.json.result as { isError?: boolean }).isError), false);
+    const psTxt = (psRes.json.result as { content: Array<{ text: string }> }).content[0].text;
+    assert.match(psTxt, /AGENTS\.md/);
+
+    // 2. POSIX pipeline (ls -la | head -n 3) routed cleanly to Git Bash on Windows
+    const posixRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "bash", arguments: { command: "ls -la | head -n 3" } },
+      4,
+      sid,
+    );
+    assert.equal(Boolean((posixRes.json.result as { isError?: boolean }).isError), false);
+
+    // 3. CMD command (dir /b && echo CMD_OK)
+    const cmdRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "bash", arguments: { command: "dir /b && echo CMD_OK" } },
+      5,
+      sid,
+    );
+    assert.equal(Boolean((cmdRes.json.result as { isError?: boolean }).isError), false);
+    assert.match((cmdRes.json.result as { content: Array<{ text: string }> }).content[0].text, /CMD_OK/);
+
+    // 4. Parallel bash commands[] runs concurrently
+    const parBash = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "bash",
+        arguments: {
+          commands: ["echo alpha_1", "echo beta_2", "echo gamma_3"],
+        },
+      },
+      6,
+      sid,
+    );
+    const parBashTxt = (parBash.json.result as { content: Array<{ text: string }> }).content[0].text;
+    assert.equal(Boolean((parBash.json.result as { isError?: boolean }).isError), false);
+    assert.match(parBashTxt, /alpha_1/);
+    assert.match(parBashTxt, /beta_2/);
+    assert.match(parBashTxt, /gamma_3/);
+
+    // 5. Native `parallel` tool executes read/find/bash concurrently AND still enforces turbo-guarded!
+    const parStart = Date.now();
+    const parTool = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "parallel",
+        arguments: {
+          calls: [
+            { name: "read", arguments: { path: "AGENTS.md" } },
+            { name: "find", arguments: { pattern: "*.md" } },
+            { name: "bash", arguments: { command: "Start-Sleep -Milliseconds 250; echo slp1" } },
+            { name: "bash", arguments: { command: "Start-Sleep -Milliseconds 250; echo slp2" } },
+          ],
+        },
+      },
+      7,
+      sid,
+    );
+    const parElapsed = Date.now() - parStart;
+    const parRes = parTool.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(Boolean(parRes.isError), false);
+    assert.match(parRes.content[0].text, /slp1/);
+    assert.match(parRes.content[0].text, /slp2/);
+    assert.ok(parElapsed < 2500, `Expected parallel sleep execution, took ${parElapsed}ms`);
+
+    // 6. Destructive command inside `parallel` or `bash.commands` MUST trigger turbo-guarded approval
+    const guardedPromise = rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "parallel",
+        arguments: {
+          calls: [
+            { name: "read", arguments: { path: "AGENTS.md" } },
+            { name: "bash", arguments: { command: "git reset --hard HEAD~1" } },
+          ],
+        },
+      },
+      8,
+      sid,
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    const pend = h.approvals.listPending();
+    assert.equal(pend.length, 1);
+    assert.equal(pend[0].riskLevel, "destructive");
+    h.approvals.resolveApproval(pend[0].id, false, "Blocked inside parallel");
+    const guardedRes = await guardedPromise;
+    assert.equal((guardedRes.json.result as { isError?: boolean }).isError, true);
+    assert.match((guardedRes.json.result as { content: Array<{ text: string }> }).content[0].text, /Blocked inside parallel/);
+
+    // 7. JSON-RPC array batch runs concurrently
+    const batchRes = await httpReq(
+      h.port,
+      "POST",
+      "/mcp",
+      JSON.stringify([
+        { jsonrpc: "2.0", id: 101, method: "tools/call", params: { name: "find", arguments: { pattern: "*.md" } } },
+        { jsonrpc: "2.0", id: 102, method: "tools/call", params: { name: "grep", arguments: { pattern: "strict tests" } } },
+      ]),
+      { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Mcp-Session-Id": sid },
+    );
+    assert.equal(batchRes.status, 200);
+    const batchArr = JSON.parse(batchRes.body.toString("utf-8")) as Array<{ id: number; result: { isError?: boolean } }>;
+    assert.equal(batchArr.length, 2);
+    assert.equal(Boolean(batchArr[0].result.isError), false);
+    assert.equal(Boolean(batchArr[1].result.isError), false);
   } finally {
     await h.cleanup();
   }

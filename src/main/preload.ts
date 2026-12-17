@@ -16,12 +16,12 @@ const api: PiMcpApi = {
   setTheme: (theme: ThemeMode) => ipcRenderer.invoke("pi:setTheme", theme) as Promise<MediatorState>,
   startFunnel: () => ipcRenderer.invoke("pi:startFunnel") as Promise<MediatorState>,
   stopFunnel: () => ipcRenderer.invoke("pi:stopFunnel") as Promise<MediatorState>,
-  rearmEstablishGate: () => ipcRenderer.invoke("pi:rearmEstablishGate") as Promise<MediatorState>,
+  newSession: () => ipcRenderer.invoke("pi:newSession") as Promise<MediatorState>,
   resolveApproval: (id: string, approved: boolean, note?: string) =>
     ipcRenderer.invoke("pi:resolveApproval", id, approved, note) as Promise<MediatorState>,
   readSkillDocument: (name: string) =>
     ipcRenderer.invoke("pi:readSkillDocument", name) as Promise<SkillDocument | null>,
-  clearActivities: () => ipcRenderer.invoke("pi:clearActivities") as Promise<MediatorState>,
+  openLogsFolder: () => ipcRenderer.invoke("pi:openLogsFolder") as Promise<void>,
   copyText: (text: string) => ipcRenderer.invoke("pi:copyText", text) as Promise<void>,
   quitApp: () => ipcRenderer.invoke("pi:quitApp") as Promise<void>,
   onStateChange: (listener: (state: MediatorState) => void) => {

@@ -2,19 +2,14 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { ActivityEntry, ActivityOutcome } from "../shared/types";
 import { Config } from "./config";
+import { FlightRecorder } from "./flight_recorder";
 import { OAuthStore } from "./oauth";
 import { ApprovalManager, evaluateToolCall } from "./security";
 import { SkillRegistry } from "./skills";
-import { PiToolset } from "./tools";
+import { PiToolset, type ToolResult } from "./tools";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_VERSION = "2.0.0";
-const DEFAULT_ESTABLISH_IDLE_TTL_MS = 30 * 60 * 1000;
-
-interface EstablishedEntry {
-  epoch: number;
-  lastSeenAt: number;
-}
 
 function tsNow(): string {
   const d = new Date();
@@ -22,7 +17,16 @@ function tsNow(): string {
 }
 
 function summarizeArgs(toolName: string, args: Record<string, unknown>): string {
-  if (toolName === "bash") return String(args.command ?? "").slice(0, 100);
+  if (toolName === "bash") {
+    if (Array.isArray(args.commands) && args.commands.length > 0) {
+      return `[${args.commands.length} cmds] ${String(args.commands[0] ?? "").slice(0, 80)}`;
+    }
+    return String(args.command ?? "").slice(0, 100);
+  }
+  if (toolName === "parallel") {
+    const count = Array.isArray(args.calls) ? args.calls.length : 0;
+    return `${count} parallel calls`;
+  }
   if (toolName === "skill") return `/${String(args.name ?? "").replace(/^\/+/, "")}`;
   if (toolName === "establish") return "Initialize AGY context & skills";
   if (args.path) return String(args.path);
@@ -60,9 +64,9 @@ export class PiMCPServer {
   public readonly approvals: ApprovalManager;
 
   public workspaceEpoch = 1;
+  public sessionEstablished = false;
+  public readonly recorder?: FlightRecorder;
   private readonly sessions = new Set<string>();
-  private readonly establishedClients = new Map<string, EstablishedEntry>();
-  private readonly establishIdleTtlMs: number;
   private readonly activities: ActivityEntry[] = [];
   private readonly httpServer: http.Server;
   private readonly onActivityChange?: () => void;
@@ -71,16 +75,16 @@ export class PiMCPServer {
     config: Config;
     skills: SkillRegistry;
     approvals: ApprovalManager;
+    recorder?: FlightRecorder;
     onActivityChange?: () => void;
-    establishIdleTtlMs?: number;
   }) {
     this.config = opts.config;
     this.skills = opts.skills;
     this.approvals = opts.approvals;
+    this.recorder = opts.recorder;
     this.oauth = new OAuthStore(this.config);
-    this.toolset = new PiToolset(this.config, this.skills);
+    this.toolset = new PiToolset(this.config, this.skills, this.recorder);
     this.onActivityChange = opts.onActivityChange;
-    this.establishIdleTtlMs = opts.establishIdleTtlMs ?? DEFAULT_ESTABLISH_IDLE_TTL_MS;
 
     this.httpServer = http.createServer((req, res) => {
       this._handleRequest(req, res).catch((err) => {
@@ -128,24 +132,16 @@ export class PiMCPServer {
 
   public bumpWorkspaceEpoch(): number {
     this.workspaceEpoch += 1;
-    this.establishedClients.clear();
+    this.sessionEstablished = false;
     return this.workspaceEpoch;
   }
 
-  private _clientKeyFromRequest(req: http.IncomingMessage): string {
-    if (this.config.authMode === "none") {
-      return "anonymous";
-    }
-    const authHeader = String(req.headers.authorization || "");
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    if (!token) {
-      return "anonymous";
-    }
-    const oauthRecord = this.oauth.accessTokens[token];
-    if (oauthRecord?.client_id) {
-      return `oauth:${oauthRecord.client_id}`;
-    }
-    return `bearer:${crypto.createHash("sha256").update(token, "utf-8").digest("hex")}`;
+  public resetSession(): number {
+    this.workspaceEpoch += 1;
+    this.sessionEstablished = false;
+    this.activities.length = 0;
+    this.onActivityChange?.();
+    return this.workspaceEpoch;
   }
 
   public listActivities(): ActivityEntry[] {
@@ -474,65 +470,73 @@ export class PiMCPServer {
 
   private async _handleMcpPost(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const raw = (await readRequestBody(req)).toString("utf-8");
+    this.recorder?.boundary("http_ingress", {
+      method: req.method,
+      path: req.url,
+      sessionId: req.headers["mcp-session-id"] || null,
+      rawBody: raw,
+    });
+
     let payload: unknown;
     try {
       payload = JSON.parse(raw);
     } catch (err: unknown) {
-      this._sendJson(req, res, 400, {
+      const errBody = {
         jsonrpc: "2.0",
         id: null,
         error: {
           code: -32700,
           message: `Parse error: ${err instanceof Error ? err.message : String(err)}`,
         },
-      });
+      };
+      this.recorder?.boundary("http_egress", { status: 400, payload: errBody });
+      this._sendJson(req, res, 400, errBody);
       return;
     }
 
-    const clientKey = this._clientKeyFromRequest(req);
-
     if (Array.isArray(payload)) {
+      const results = await Promise.all(
+        payload.map((item) => this._dispatchRpc(item as Record<string, unknown>)),
+      );
       const responses: unknown[] = [];
       const extraHeaders: Record<string, string> = {};
-      for (const item of payload) {
-        const { response, headers } = await this._dispatchRpc(
-          item as Record<string, unknown>,
-          clientKey,
-        );
+      for (const { response, headers } of results) {
         Object.assign(extraHeaders, headers);
         if (response !== null) responses.push(response);
       }
       if (responses.length === 0) {
+        this.recorder?.boundary("http_egress", { status: 202, batchCount: payload.length });
         this._sendBytes(req, res, 202, Buffer.alloc(0), "text/plain", extraHeaders);
       } else {
+        this.recorder?.boundary("http_egress", { status: 200, batchCount: responses.length });
         this._sendJson(req, res, 200, responses, extraHeaders);
       }
       return;
     }
 
     if (!payload || typeof payload !== "object") {
-      this._sendJson(req, res, 400, {
+      const invalidBody = {
         jsonrpc: "2.0",
         id: null,
         error: { code: -32600, message: "Invalid Request" },
-      });
+      };
+      this.recorder?.boundary("http_egress", { status: 400, payload: invalidBody });
+      this._sendJson(req, res, 400, invalidBody);
       return;
     }
 
-    const { response, headers } = await this._dispatchRpc(
-      payload as Record<string, unknown>,
-      clientKey,
-    );
+    const { response, headers } = await this._dispatchRpc(payload as Record<string, unknown>);
     if (response === null) {
+      this.recorder?.boundary("http_egress", { status: 202 });
       this._sendBytes(req, res, 202, Buffer.alloc(0), "text/plain", headers);
     } else {
+      this.recorder?.boundary("http_egress", { status: 200, payload: response });
       this._sendJson(req, res, 200, response, headers);
     }
   }
 
   private async _dispatchRpc(
     rpc: Record<string, unknown>,
-    clientKey: string,
   ): Promise<{ response: Record<string, unknown> | null; headers: Record<string, string> }> {
     const method = String(rpc.method || "");
     const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<string, unknown>;
@@ -591,36 +595,25 @@ export class PiMCPServer {
         params.arguments && typeof params.arguments === "object"
           ? (params.arguments as Record<string, unknown>)
           : {};
-      const actId = crypto.randomBytes(6).toString("hex");
-      const started = Date.now();
-      const summary = summarizeArgs(toolName, toolArgs);
 
-      this._recordActivity({
-        id: actId,
-        timestamp: tsNow(),
-        toolName,
-        summary,
-        argsJson: JSON.stringify(toolArgs, null, 2),
-        outcome: "pending",
-      });
-
-      // 1. Strict Establish Gate per client token + workspace epoch + idle TTL
-      const now = Date.now();
-      const entry = this.establishedClients.get(clientKey);
-      const isEstablished =
-        Boolean(entry) &&
-        entry!.epoch === this.workspaceEpoch &&
-        now - entry!.lastSeenAt < this.establishIdleTtlMs;
-
-      if (toolName !== "establish" && !isEstablished) {
+      // Explicit Session Establish Gate: stays established once `establish` succeeds
+      // until New Session or workspace/boundary change resets `sessionEstablished`.
+      if (toolName !== "establish" && !this.sessionEstablished) {
+        const actId = crypto.randomBytes(6).toString("hex");
         const msg =
           `Session not established for current workspace (${this.config.rootDir}, epoch ${this.workspaceEpoch}). ` +
           "Call `establish` with `{}` first to receive Antigravity global directives, workspace context, and registered `/skill` CLI commands before calling any other tool.";
-        this._updateActivity(actId, {
+        this._recordActivity({
+          id: actId,
+          timestamp: tsNow(),
+          toolName,
+          summary: summarizeArgs(toolName, toolArgs),
+          argsJson: JSON.stringify(toolArgs, null, 2),
           outcome: "blocked",
-          durationMs: Date.now() - started,
-          detail: "Blocked until establish() runs for the current client/workspace.",
+          durationMs: 0,
+          detail: "Blocked until establish() runs for the current session.",
         });
+        this.recorder?.trace("establish_gate_blocked", [toolName, toolArgs]);
         return {
           response: isNotification
             ? null
@@ -636,69 +629,14 @@ export class PiMCPServer {
         };
       }
 
-      if (isEstablished && entry) {
-        entry.lastSeenAt = now;
-      }
-
-      // 2. Security mode policy evaluation
-      const evaluation = evaluateToolCall(toolName, toolArgs, {
-        securityMode: this.config.securityMode,
-        rootDir: this.config.rootDir,
-        unrestricted: this.config.unrestricted,
-      });
-
-      if (evaluation.action === "ask") {
-        const decision = await this.approvals.requestApproval(
-          toolName,
-          toolArgs,
-          evaluation.riskLevel || "review",
-          evaluation.reason || "User confirmation required.",
-          evaluation.summary || summary,
-        );
-        if (!decision.approved) {
-          const reasonMsg = decision.note
-            ? `Denied by user in Pi-MCP Mediator: ${decision.note}`
-            : "Denied by user in Pi-MCP Mediator.";
-          this._updateActivity(actId, {
-            outcome: "denied",
-            durationMs: Date.now() - started,
-            detail: reasonMsg,
-          });
-          return {
-            response: isNotification
-              ? null
-              : {
-                  jsonrpc: "2.0",
-                  id: reqId,
-                  result: {
-                    isError: true,
-                    content: [{ type: "text", text: reasonMsg }],
-                  },
-                },
-            headers,
-          };
-        }
-      }
-
-      // 3. Execute tool
-      const result = await this.toolset.callTool(toolName, toolArgs, {
-        workspaceEpoch: this.workspaceEpoch,
-      });
+      const result =
+        toolName === "parallel"
+          ? await this._executeParallelTool(toolArgs)
+          : await this._executeSingleGatedTool(toolName, toolArgs);
 
       if (toolName === "establish" && !result.isError) {
-        this.establishedClients.set(clientKey, {
-          epoch: this.workspaceEpoch,
-          lastSeenAt: Date.now(),
-        });
+        this.sessionEstablished = true;
       }
-
-      const outcome: ActivityOutcome = result.isError ? "error" : "ok";
-      const firstText = result.content.find((c) => c.type === "text")?.text;
-      this._updateActivity(actId, {
-        outcome,
-        durationMs: Date.now() - started,
-        detail: firstText ? firstText.slice(0, 600) : undefined,
-      });
 
       return {
         response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result },
@@ -792,6 +730,177 @@ export class PiMCPServer {
         error: { code: -32601, message: `Method not found: ${method}` },
       },
       headers,
+    };
+  }
+
+  private async _executeSingleGatedTool(
+    toolName: string,
+    toolArgs: Record<string, unknown>,
+  ): Promise<ToolResult> {
+    const actId = crypto.randomBytes(6).toString("hex");
+    const started = Date.now();
+    const summary = summarizeArgs(toolName, toolArgs);
+
+    this._recordActivity({
+      id: actId,
+      timestamp: tsNow(),
+      toolName,
+      summary,
+      argsJson: JSON.stringify(toolArgs, null, 2),
+      outcome: "pending",
+    });
+
+    const evaluation = evaluateToolCall(toolName, toolArgs, {
+      securityMode: this.config.securityMode,
+      rootDir: this.config.rootDir,
+      unrestricted: this.config.unrestricted,
+    });
+    this.recorder?.boundary("security_gate", {
+      toolName,
+      action: evaluation.action,
+      riskLevel: evaluation.riskLevel,
+      reason: evaluation.reason,
+    });
+
+    if (evaluation.action === "ask") {
+      const decision = await this.approvals.requestApproval(
+        toolName,
+        toolArgs,
+        evaluation.riskLevel || "review",
+        evaluation.reason || "User confirmation required.",
+        evaluation.summary || summary,
+      );
+      if (!decision.approved) {
+        const reasonMsg = decision.note
+          ? `Denied by user in Pi-MCP Mediator: ${decision.note}`
+          : "Denied by user in Pi-MCP Mediator.";
+        this._updateActivity(actId, {
+          outcome: "denied",
+          durationMs: Date.now() - started,
+          detail: reasonMsg,
+        });
+        this.recorder?.trace("tool_call", [toolName, toolArgs], "denied", reasonMsg);
+        return {
+          isError: true,
+          content: [{ type: "text", text: reasonMsg }],
+        };
+      }
+    }
+
+    const result = await this.toolset.callTool(toolName, toolArgs, {
+      workspaceEpoch: this.workspaceEpoch,
+    });
+
+    const outcome: ActivityOutcome = result.isError ? "error" : "ok";
+    const firstText = result.content.find((c) => c.type === "text")?.text;
+    this._updateActivity(actId, {
+      outcome,
+      durationMs: Date.now() - started,
+      detail: firstText ? firstText.slice(0, 600) : undefined,
+    });
+    this.recorder?.trace("tool_call", [toolName, toolArgs], outcome, result.isError ? firstText : undefined);
+    return result;
+  }
+
+  private async _executeParallelTool(args: Record<string, unknown>): Promise<ToolResult> {
+    const rawCalls = Array.isArray(args.calls) ? args.calls : [];
+    if (rawCalls.length === 0) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "`calls` must be a non-empty array of tool calls." }],
+      };
+    }
+    if (rawCalls.length > 20) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "`calls` supports at most 20 items per batch." }],
+      };
+    }
+
+    const maxConc = Math.min(20, Math.max(1, Number(args.max_concurrency ?? 8) || 8));
+    const startedBatch = Date.now();
+    const results: Array<{
+      name: string;
+      elapsedMs: number;
+      result: ToolResult;
+    }> = new Array(rawCalls.length);
+
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= rawCalls.length) return;
+
+        const rawItem = rawCalls[idx];
+        const item =
+          rawItem && typeof rawItem === "object"
+            ? (rawItem as Record<string, unknown>)
+            : {};
+        const childName = String(item.name || "");
+        const childArgs =
+          item.arguments && typeof item.arguments === "object"
+            ? (item.arguments as Record<string, unknown>)
+            : {};
+        const itemStart = Date.now();
+
+        if (!childName || childName === "parallel" || childName === "establish") {
+          results[idx] = {
+            name: childName || "unknown",
+            elapsedMs: Date.now() - itemStart,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `Tool '${childName || "unknown"}' cannot be nested inside \`parallel\`.`,
+                },
+              ],
+            },
+          };
+          continue;
+        }
+
+        const res = await this._executeSingleGatedTool(childName, childArgs);
+        results[idx] = {
+          name: childName,
+          elapsedMs: Date.now() - itemStart,
+          result: res,
+        };
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(maxConc, rawCalls.length) }, () => worker()),
+    );
+
+    const totalMs = Date.now() - startedBatch;
+    const anyError = results.some((r) => r.result.isError);
+    const outContent: ToolResult["content"] = [];
+    const textSections: string[] = [
+      `Parallel batch completed: ${results.length} calls in ${totalMs}ms (max_concurrency=${maxConc})`,
+    ];
+
+    for (let i = 0; i < results.length; i += 1) {
+      const r = results[i];
+      const tag = r.result.isError ? "ERR" : "OK";
+      const texts = r.result.content
+        .filter((c): c is { type: "text"; text: string } => c.type === "text")
+        .map((c) => c.text)
+        .join("\n");
+      textSections.push(`[${i + 1}/${results.length}] ${r.name} (${tag}, ${r.elapsedMs}ms)\n${texts}`);
+
+      for (const blk of r.result.content) {
+        if (blk.type === "image") {
+          outContent.push(blk);
+        }
+      }
+    }
+
+    outContent.unshift({ type: "text", text: textSections.join("\n\n---\n\n") });
+    return {
+      isError: anyError,
+      content: outContent,
     };
   }
 }

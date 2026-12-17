@@ -68,6 +68,8 @@ export interface MediatorState {
   tunnelError: string;
   publicUrl: string;
   workspaceEpoch: number;
+  sessionEstablished: boolean;
+  logsDir: string;
   skills: SkillSummary[];
   pendingApprovals: ApprovalRequest[];
   activities: ActivityEntry[];
@@ -85,10 +87,10 @@ export interface PiMcpApi {
   setTheme(theme: ThemeMode): Promise<MediatorState>;
   startFunnel(): Promise<MediatorState>;
   stopFunnel(): Promise<MediatorState>;
-  rearmEstablishGate(): Promise<MediatorState>;
+  newSession(): Promise<MediatorState>;
   resolveApproval(id: string, approved: boolean, note?: string): Promise<MediatorState>;
   readSkillDocument(name: string): Promise<SkillDocument | null>;
-  clearActivities(): Promise<MediatorState>;
+  openLogsFolder(): Promise<void>;
   copyText(text: string): Promise<void>;
   quitApp(): Promise<void>;
   onStateChange(listener: (state: MediatorState) => void): () => void;

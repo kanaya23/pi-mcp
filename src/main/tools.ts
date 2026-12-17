@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Config } from "./config";
+import { FlightRecorder } from "./flight_recorder";
 import { SkillRegistry } from "./skills";
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
@@ -326,10 +328,12 @@ function resizeImageIfPossible(
 export class PiToolset {
   public readonly config: Config;
   public readonly skills: SkillRegistry;
+  public readonly recorder?: FlightRecorder;
 
-  constructor(config: Config, skills: SkillRegistry) {
+  constructor(config: Config, skills: SkillRegistry, recorder?: FlightRecorder) {
     this.config = config;
     this.skills = skills;
+    this.recorder = recorder;
   }
 
   public getSystemInstructions(): string {
@@ -587,7 +591,7 @@ export class PiToolset {
         {
           name: "bash",
           description:
-            "Execute a shell command on the local Windows PC (PowerShell with automatic cmd/Git-Bash fallback for &&, ||, and POSIX utilities) and return stdout, stderr, and exit code.",
+            "Execute shell command(s) on the local Windows PC (smart routing across UTF-8 PowerShell .ps1, cmd.exe, and Git Bash). Supports running multiple `commands` in parallel.",
           annotations: {
             title: "Run Shell Command",
             readOnlyHint: false,
@@ -600,7 +604,17 @@ export class PiToolset {
             properties: {
               command: {
                 type: "string",
-                description: "Shell command to execute.",
+                description: "Single shell command or multiline script to execute.",
+              },
+              commands: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional list of commands to execute concurrently in parallel.",
+              },
+              shell: {
+                type: "string",
+                enum: ["auto", "powershell", "cmd", "bash"],
+                description: "Target shell (default: 'auto').",
               },
               cwd: {
                 type: "string",
@@ -608,16 +622,54 @@ export class PiToolset {
               },
               timeout: {
                 type: "integer",
-                description: `Timeout in seconds (default: ${this.config.defaultBashTimeout}, max: 300).`,
+                description: `Timeout in seconds per command (default: ${this.config.defaultBashTimeout}, max: 300).`,
                 minimum: 1,
                 maximum: 300,
               },
             },
-            required: ["command"],
           },
         },
       );
     }
+
+    tools.push({
+      name: "parallel",
+      description:
+        "Execute multiple independent tool calls concurrently in one turn (`read`, `find`, `grep`, `skill`, `bash`, `write`, `edit`, `screenshot`). Every child call obeys the active security mode.",
+      annotations: {
+        title: "Run Tools in Parallel",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      inputSchema: {
+        type: "object",
+        properties: {
+          calls: {
+            type: "array",
+            minItems: 1,
+            maxItems: 20,
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string", description: "Tool name to execute." },
+                arguments: { type: "object", description: "Tool arguments object." },
+              },
+              required: ["name"],
+            },
+            description: "List of tool calls (1 to 20) to run concurrently.",
+          },
+          max_concurrency: {
+            type: "integer",
+            minimum: 1,
+            maximum: 20,
+            description: "Maximum concurrent workers (default: 8).",
+          },
+        },
+        required: ["calls"],
+      },
+    });
 
     return tools;
   }
@@ -1046,73 +1098,183 @@ export class PiToolset {
     };
   }
 
-  private async _toolBash(args: Record<string, unknown>): Promise<ToolResult> {
-    const command = String(args.command ?? "");
-    const cwd = args.cwd ? this.resolvePath(String(args.cwd)) : this.config.rootDir;
-    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-      throw new Error(`Working directory not found: ${cwd}`);
-    }
-    const timeoutSec = Math.min(
-      300,
-      Math.max(1, Number(args.timeout ?? this.config.defaultBashTimeout) || this.config.defaultBashTimeout),
+  private async _runPowerShellFile(
+    command: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    timeoutMs: number,
+  ): Promise<ExecResult> {
+    const pwsh = findExecutableOnPath("pwsh");
+    const tmpPs1 = path.join(
+      os.tmpdir(),
+      `pi_mcp_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.ps1`,
     );
-    const isWin = process.platform === "win32";
-    const env = isWin ? getWindowsEnv() : { ...process.env };
-    const started = Date.now();
-    const timeoutMs = timeoutSec * 1000;
+    const wrapped = [
+      "\uFEFF$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      command,
+      "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+      "elseif (-not $?) { exit 1 }",
+    ].join("\r\n");
 
-    let res: ExecResult;
-    if (isWin) {
-      const pwsh = findExecutableOnPath("pwsh");
-      res = await spawnShell(
+    fs.writeFileSync(tmpPs1, wrapped, "utf-8");
+    try {
+      return await spawnShell(
         pwsh || "powershell",
-        ["-NoProfile", "-NonInteractive", "-Command", command],
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPs1],
         cwd,
         env,
         timeoutMs,
       );
+    } finally {
+      try {
+        if (fs.existsSync(tmpPs1)) fs.unlinkSync(tmpPs1);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
 
-      if (!res.timedOut && res.code !== 0) {
-        const isSepErr = res.stderr.includes("is not a valid statement separator");
-        const isBindErr =
-          res.stderr.includes("ParameterBindingException") ||
-          res.stderr.includes("NamedParameterNotFound");
-        if (isSepErr || isBindErr) {
-          const remMs = Math.max(1000, timeoutMs - (Date.now() - started));
-          let fallback: ExecResult | null = null;
-          const cmdRes = await spawnShell("cmd.exe", ["/c", command], cwd, env, remMs);
-          if (cmdRes.code === 0) {
-            fallback = cmdRes;
-          } else {
-            const bashExe = findWindowsBash();
-            if (bashExe) {
-              const remBash = Math.max(1000, timeoutMs - (Date.now() - started));
-              const bashRes = await spawnShell(bashExe, ["-c", command], cwd, env, remBash);
-              fallback = bashRes;
+  private _detectShellRoute(command: string, requestedShell: string): "powershell" | "cmd" | "bash" {
+    if (requestedShell === "powershell" || requestedShell === "cmd" || requestedShell === "bash") {
+      return requestedShell;
+    }
+    const hasPsSyntax =
+      /\$[A-Za-z_][A-Za-z0-9_]*\s*=|\b(?:Get|Set|New|Remove|Select|Where|ForEach|Write|Invoke|Start|Stop)-[A-Za-z]+\b/i.test(
+        command,
+      );
+    if (hasPsSyntax) {
+      return "powershell";
+    }
+    const hasPosixSignals =
+      /\b(?:ls\s+-|head\s+-|tail\s+-|wc\s+-|grep\s+|awk\s+|sed\s+|cut\s+|xargs\b|export\s+|chmod\s+|chown\s+|cat\s+|find\s+\.\s+-)|2>\/dev\/null|>\s*\/dev\/null|\[\[/.test(
+        command,
+      );
+    if (hasPosixSignals && findWindowsBash()) {
+      return "bash";
+    }
+    const hasCmdSignals =
+      /^\s*(?:dir\s+\/|copy\s+\/|xcopy\s+|robocopy\s+|findstr\s+|mklink\s+|set\s+[A-Za-z0-9_]+=)/im.test(
+        command,
+      ) || /%[A-Za-z0-9_]+%/.test(command);
+    if (hasCmdSignals) {
+      return "cmd";
+    }
+    return "powershell";
+  }
+
+  private async _executeSingleShellCommand(
+    command: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    timeoutSec: number,
+    requestedShell: string,
+  ): Promise<{ res: ExecResult; elapsedSec: string; usedShell: string }> {
+    const started = Date.now();
+    const timeoutMs = timeoutSec * 1000;
+    const isWin = process.platform === "win32";
+    let res: ExecResult;
+    let usedShell = requestedShell;
+
+    if (!isWin) {
+      usedShell = "sh";
+      res = await spawnShell("/bin/sh", ["-c", command], cwd, env, timeoutMs);
+    } else {
+      const primaryRoute = this._detectShellRoute(command, requestedShell);
+      usedShell = primaryRoute;
+
+      if (primaryRoute === "bash") {
+        const bashExe = findWindowsBash();
+        if (bashExe) {
+          res = await spawnShell(bashExe, ["-c", command], cwd, env, timeoutMs);
+        } else {
+          usedShell = "powershell";
+          res = await this._runPowerShellFile(command, cwd, env, timeoutMs);
+        }
+      } else if (primaryRoute === "cmd") {
+        res = await spawnShell("cmd.exe", ["/d", "/s", "/c", command], cwd, env, timeoutMs);
+      } else {
+        res = await this._runPowerShellFile(command, cwd, env, timeoutMs);
+      }
+
+      if (requestedShell === "auto" && !res.timedOut && res.code !== 0) {
+        const needsFallback =
+          primaryRoute === "powershell" &&
+          (res.stderr.includes("is not a valid statement separator") ||
+            res.stderr.includes("ParserError") ||
+            res.stderr.includes("ParameterBindingException") ||
+            res.stderr.includes("NamedParameterNotFound") ||
+            res.stderr.includes("CommandNotFoundException") ||
+            res.stderr.includes("UnexpectedToken"));
+
+        if (needsFallback) {
+          const bashExe = findWindowsBash();
+          const preferBash =
+            /\b(ls|head|tail|wc|grep|awk|sed|cat|cut|xargs)\b/.test(command) && Boolean(bashExe);
+
+          if (preferBash && bashExe) {
+            const remBash = Math.max(1000, timeoutMs - (Date.now() - started));
+            const bRes = await spawnShell(bashExe, ["-c", command], cwd, env, remBash);
+            if (bRes.code === 0) {
+              res = bRes;
+              usedShell = "bash";
+            } else {
+              const remCmd = Math.max(1000, timeoutMs - (Date.now() - started));
+              const cRes = await spawnShell("cmd.exe", ["/d", "/s", "/c", command], cwd, env, remCmd);
+              if (cRes.code === 0) {
+                res = cRes;
+                usedShell = "cmd";
+              } else {
+                res = bRes;
+                usedShell = "bash";
+              }
             }
-          }
-          if (fallback) {
-            res = fallback;
+          } else {
+            const remCmd = Math.max(1000, timeoutMs - (Date.now() - started));
+            const cRes = await spawnShell("cmd.exe", ["/d", "/s", "/c", command], cwd, env, remCmd);
+            if (cRes.code === 0) {
+              res = cRes;
+              usedShell = "cmd";
+            } else if (bashExe) {
+              const remBash = Math.max(1000, timeoutMs - (Date.now() - started));
+              const bRes = await spawnShell(bashExe, ["-c", command], cwd, env, remBash);
+              if (bRes.code === 0) {
+                res = bRes;
+                usedShell = "bash";
+              }
+            }
           }
         }
       }
-    } else {
-      res = await spawnShell("/bin/sh", ["-c", command], cwd, env, timeoutMs);
-    }
-
-    if (res.timedOut) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Command timed out after ${timeoutSec}s.\nPartial stdout:\n${res.stdout}\nPartial stderr:\n${res.stderr}`,
-          },
-        ],
-      };
     }
 
     const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
+    this.recorder?.boundary("shell_exec", {
+      command,
+      shell: usedShell,
+      cwd,
+      exitCode: res.code,
+      timedOut: res.timedOut,
+      elapsedSec,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    });
+    return { res, elapsedSec, usedShell };
+  }
+
+  private _formatSingleExecOutput(
+    res: ExecResult,
+    elapsedSec: string,
+    cwd: string,
+    timeoutSec: number,
+    usedShell: string,
+  ): { isError: boolean; text: string } {
+    if (res.timedOut) {
+      return {
+        isError: true,
+        text: `Command timed out after ${timeoutSec}s (shell=${usedShell}).\nPartial stdout:\n${res.stdout}\nPartial stderr:\n${res.stderr}`,
+      };
+    }
+
     let combined = res.stdout;
     if (res.stderr) {
       if (combined && !combined.endsWith("\n")) combined += "\n";
@@ -1128,10 +1290,68 @@ export class PiToolset {
       note = `\n[Output truncated to last ${this.config.maxOutputBytes} bytes. Full log saved to: ${logPath}]`;
     }
 
-    const header = `exit_code=${res.code} (${elapsedSec}s) cwd=${cwd}`;
+    const header = `exit_code=${res.code} (${elapsedSec}s, shell=${usedShell}) cwd=${cwd}`;
     return {
       isError: res.code !== 0,
-      content: [{ type: "text", text: `${header}\n${combined}${note}`.trim() }],
+      text: `${header}\n${combined}${note}`.trim(),
+    };
+  }
+
+  private async _toolBash(args: Record<string, unknown>): Promise<ToolResult> {
+    const cwd = args.cwd ? this.resolvePath(String(args.cwd)) : this.config.rootDir;
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+      throw new Error(`Working directory not found: ${cwd}`);
+    }
+    const timeoutSec = Math.min(
+      300,
+      Math.max(1, Number(args.timeout ?? this.config.defaultBashTimeout) || this.config.defaultBashTimeout),
+    );
+    const requestedShell = String(args.shell || "auto");
+    const env = process.platform === "win32" ? getWindowsEnv() : { ...process.env };
+
+    const batchCommands = Array.isArray(args.commands)
+      ? args.commands.map((c) => String(c)).filter((c) => c.trim().length > 0)
+      : [];
+
+    if (batchCommands.length > 0) {
+      const results = await Promise.all(
+        batchCommands.map(async (cmd, idx) => {
+          const { res, elapsedSec, usedShell } = await this._executeSingleShellCommand(
+            cmd,
+            cwd,
+            env,
+            timeoutSec,
+            requestedShell,
+          );
+          const formatted = this._formatSingleExecOutput(res, elapsedSec, cwd, timeoutSec, usedShell);
+          return {
+            isError: formatted.isError,
+            block: `[${idx + 1}/${batchCommands.length}] $ ${cmd}\n${formatted.text}`,
+          };
+        }),
+      );
+      const anyErr = results.some((r) => r.isError);
+      return {
+        isError: anyErr,
+        content: [{ type: "text", text: results.map((r) => r.block).join("\n\n---\n\n") }],
+      };
+    }
+
+    const command = String(args.command ?? "");
+    if (!command.trim()) {
+      throw new Error("Either `command` or `commands` is required.");
+    }
+    const { res, elapsedSec, usedShell } = await this._executeSingleShellCommand(
+      command,
+      cwd,
+      env,
+      timeoutSec,
+      requestedShell,
+    );
+    const formatted = this._formatSingleExecOutput(res, elapsedSec, cwd, timeoutSec, usedShell);
+    return {
+      isError: formatted.isError,
+      content: [{ type: "text", text: formatted.text }],
     };
   }
 

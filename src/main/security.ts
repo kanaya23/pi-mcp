@@ -119,7 +119,7 @@ export function evaluateToolCall(
   args: Record<string, unknown>,
   opts: { securityMode: SecurityMode; rootDir: string; unrestricted: boolean },
 ): PolicyEvaluation {
-  if (toolName === "establish" || toolName === "skill") {
+  if (toolName === "establish" || toolName === "skill" || toolName === "parallel") {
     return { action: "allow" };
   }
 
@@ -177,24 +177,35 @@ export function evaluateToolCall(
   }
 
   if (toolName === "bash") {
-    const command = String(args.command ?? "");
+    const cmdList: string[] = [];
+    if (typeof args.command === "string" && args.command.trim()) {
+      cmdList.push(args.command);
+    }
+    if (Array.isArray(args.commands)) {
+      for (const c of args.commands) {
+        if (typeof c === "string" && c.trim()) cmdList.push(c);
+      }
+    }
+    const combinedPreview = cmdList.join(" ; ");
     const cwd = resolveCandidate(String(args.cwd ?? ""), opts.rootDir);
     if (!isInsideDir(cwd, opts.rootDir)) {
       return {
         action: "ask",
         riskLevel: "destructive",
         reason: "Executing command outside the active workspace root",
-        summary: `cwd=${cwd} | ${command.slice(0, 120)}`,
+        summary: `cwd=${cwd} | ${combinedPreview.slice(0, 120)}`,
       };
     }
-    const destructiveReason = detectDestructiveBash(command);
-    if (destructiveReason) {
-      return {
-        action: "ask",
-        riskLevel: "destructive",
-        reason: destructiveReason,
-        summary: command.slice(0, 180),
-      };
+    for (const cmd of cmdList) {
+      const destructiveReason = detectDestructiveBash(cmd);
+      if (destructiveReason) {
+        return {
+          action: "ask",
+          riskLevel: "destructive",
+          reason: destructiveReason,
+          summary: cmd.slice(0, 180),
+        };
+      }
     }
     return { action: "allow" };
   }
@@ -203,7 +214,12 @@ export function evaluateToolCall(
 }
 
 function formatSummary(toolName: string, args: Record<string, unknown>): string {
-  if (toolName === "bash") return String(args.command ?? "").slice(0, 180);
+  if (toolName === "bash") {
+    if (Array.isArray(args.commands) && args.commands.length > 0) {
+      return `[${args.commands.length} cmds] ${String(args.commands[0] ?? "").slice(0, 120)}`;
+    }
+    return String(args.command ?? "").slice(0, 180);
+  }
   if (toolName === "write" || toolName === "edit") return String(args.path ?? "");
   if (toolName === "screenshot") return `monitor=${String(args.monitor ?? "all")}`;
   return JSON.stringify(args).slice(0, 160);

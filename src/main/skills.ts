@@ -257,6 +257,7 @@ export class SkillRegistry {
         "2. When the user invokes `/<skill>` or a task matches a registered skill below, call `skill(name=\"<skill>\")` first to load its exact CLI instructions before executing commands.",
         "3. Use `read`, `find`, and `grep` for inspecting workspace files; prefer `read` + `edit` over rewriting whole files with `write`.",
         "4. Under `turbo-guarded` or `request-review`, mutating or destructive actions may pause for user approval in the Pi-MCP Mediator window. If denied, respect the denial and note any feedback.",
+        "5. Avoid slow sequential loops: use `parallel` to run independent `read`, `find`, `grep`, `skill`, or `bash` calls concurrently in one turn, or pass `commands: [...]` to `bash`.",
       ].join("\n"),
     );
 
