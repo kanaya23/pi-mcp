@@ -117,22 +117,55 @@ function findExecutableOnPath(name: string): string | null {
   return null;
 }
 
-function getWindowsEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
+function findWindowsPowerShell(): string {
+  const pwsh = findExecutableOnPath("pwsh");
+  if (pwsh) return pwsh;
+  const ps = findExecutableOnPath("powershell");
+  if (ps) return ps;
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const winPs = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return fs.existsSync(winPs) ? winPs : "powershell";
+}
+
+function findWindowsCmd(): string {
+  if (process.env.ComSpec && fs.existsSync(process.env.ComSpec)) {
+    return process.env.ComSpec;
+  }
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const sysCmd = path.join(sysRoot, "System32", "cmd.exe");
+  return fs.existsSync(sysCmd) ? sysCmd : "cmd.exe";
+}
+
+export function getWindowsEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  let rawPath = "";
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (k.toLowerCase() === "path") {
+      if (v) rawPath = rawPath ? `${rawPath};${v}` : v;
+    } else {
+      env[k] = v;
+    }
+  }
+  const sysRoot = baseEnv.SystemRoot || baseEnv.SYSTEMROOT || process.env.SystemRoot || "C:\\Windows";
   const extraDirs = [
     "C:\\Program Files\\Git\\usr\\bin",
     "C:\\Program Files\\Git\\bin",
     "C:\\Program Files (x86)\\Git\\usr\\bin",
     "C:\\Program Files (x86)\\Git\\bin",
-    path.join(process.env.LOCALAPPDATA || "", "Programs", "Git", "usr", "bin"),
-    path.join(process.env.LOCALAPPDATA || "", "Programs", "Git", "bin"),
+    path.join(baseEnv.LOCALAPPDATA || process.env.LOCALAPPDATA || "", "Programs", "Git", "usr", "bin"),
+    path.join(baseEnv.LOCALAPPDATA || process.env.LOCALAPPDATA || "", "Programs", "Git", "bin"),
   ];
-  const curPath = env.PATH || "";
-  const lower = curPath.toLowerCase();
-  const toAdd = extraDirs.filter((d) => d && fs.existsSync(d) && !lower.includes(d.toLowerCase()));
-  if (toAdd.length > 0) {
-    env.PATH = `${toAdd.join(";")};${curPath}`;
-  }
+  const systemDirs = [
+    path.join(sysRoot, "System32"),
+    sysRoot,
+    path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0"),
+  ];
+
+  const lower = rawPath.toLowerCase();
+  const prepend = extraDirs.filter((d) => d && fs.existsSync(d) && !lower.includes(d.toLowerCase()));
+  const append = systemDirs.filter((d) => d && fs.existsSync(d) && !lower.includes(d.toLowerCase()));
+  const parts = [...prepend, ...(rawPath ? [rawPath] : []), ...append];
+  env.PATH = parts.join(";");
   return env;
 }
 
@@ -1104,7 +1137,7 @@ export class PiToolset {
     env: NodeJS.ProcessEnv,
     timeoutMs: number,
   ): Promise<ExecResult> {
-    const pwsh = findExecutableOnPath("pwsh");
+    const psExe = findWindowsPowerShell();
     const tmpPs1 = path.join(
       os.tmpdir(),
       `pi_mcp_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.ps1`,
@@ -1119,7 +1152,7 @@ export class PiToolset {
     fs.writeFileSync(tmpPs1, wrapped, "utf-8");
     try {
       return await spawnShell(
-        pwsh || "powershell",
+        psExe,
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPs1],
         cwd,
         env,
@@ -1128,6 +1161,30 @@ export class PiToolset {
     } finally {
       try {
         if (fs.existsSync(tmpPs1)) fs.unlinkSync(tmpPs1);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
+  private async _runCmdFile(
+    command: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    timeoutMs: number,
+  ): Promise<ExecResult> {
+    const cmdExe = findWindowsCmd();
+    const tmpCmd = path.join(
+      os.tmpdir(),
+      `pi_mcp_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.cmd`,
+    );
+    const wrapped = `@echo off\r\nchcp 65001 >nul\r\n${command}\r\n`;
+    fs.writeFileSync(tmpCmd, wrapped, "utf-8");
+    try {
+      return await spawnShell(cmdExe, ["/d", "/c", tmpCmd], cwd, env, timeoutMs);
+    } finally {
+      try {
+        if (fs.existsSync(tmpCmd)) fs.unlinkSync(tmpCmd);
       } catch {
         // ignore cleanup error
       }
@@ -1153,7 +1210,7 @@ export class PiToolset {
       return "bash";
     }
     const hasCmdSignals =
-      /^\s*(?:dir\s+\/|copy\s+\/|xcopy\s+|robocopy\s+|findstr\s+|mklink\s+|set\s+[A-Za-z0-9_]+=)/im.test(
+      /(?:^|\&\&|\|\||;)\s*(?:dir\s+\/|copy\s+\/|xcopy\s+|robocopy\s+|findstr\s+|mklink\s+|set\s+[A-Za-z0-9_]+=)/im.test(
         command,
       ) || /%[A-Za-z0-9_]+%/.test(command);
     if (hasCmdSignals) {
@@ -1191,7 +1248,7 @@ export class PiToolset {
           res = await this._runPowerShellFile(command, cwd, env, timeoutMs);
         }
       } else if (primaryRoute === "cmd") {
-        res = await spawnShell("cmd.exe", ["/d", "/s", "/c", command], cwd, env, timeoutMs);
+        res = await this._runCmdFile(command, cwd, env, timeoutMs);
       } else {
         res = await this._runPowerShellFile(command, cwd, env, timeoutMs);
       }
@@ -1219,7 +1276,7 @@ export class PiToolset {
               usedShell = "bash";
             } else {
               const remCmd = Math.max(1000, timeoutMs - (Date.now() - started));
-              const cRes = await spawnShell("cmd.exe", ["/d", "/s", "/c", command], cwd, env, remCmd);
+              const cRes = await this._runCmdFile(command, cwd, env, remCmd);
               if (cRes.code === 0) {
                 res = cRes;
                 usedShell = "cmd";
@@ -1230,7 +1287,7 @@ export class PiToolset {
             }
           } else {
             const remCmd = Math.max(1000, timeoutMs - (Date.now() - started));
-            const cRes = await spawnShell("cmd.exe", ["/d", "/s", "/c", command], cwd, env, remCmd);
+            const cRes = await this._runCmdFile(command, cwd, env, remCmd);
             if (cRes.code === 0) {
               res = cRes;
               usedShell = "cmd";
@@ -1398,10 +1455,10 @@ export class PiToolset {
 
     try {
       const res = await spawnShell(
-        "powershell",
+        findWindowsPowerShell(),
         ["-NoProfile", "-NonInteractive", "-Command", ps],
         this.config.rootDir,
-        process.env,
+        getWindowsEnv(),
         15_000,
       );
       if (res.code !== 0 || !fs.existsSync(tmpPng)) {

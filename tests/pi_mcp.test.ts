@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -12,6 +13,7 @@ import { FlightRecorder } from "../src/main/flight_recorder";
 import { ApprovalManager, detectDestructiveBash } from "../src/main/security";
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
+import { getWindowsEnv } from "../src/main/tools";
 
 function makeMinimalPng(width = 8, height = 8): Buffer {
   const raw = Buffer.alloc((width * 3 + 1) * height, 0x40);
@@ -842,7 +844,39 @@ test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and par
     assert.equal(batchArr.length, 2);
     assert.equal(Boolean(batchArr[0].result.isError), false);
     assert.equal(Boolean(batchArr[1].result.isError), false);
+
+    // 8. Chained CMD directory listing (`echo ok && dir /a /o-s`)
+    const dirRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "bash", arguments: { command: `echo ok && dir /a /o-s "${h.rootDir}"` } },
+      103,
+      sid,
+    );
+    const dirBody = dirRes.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(Boolean(dirBody.isError), false);
+    assert.match(dirBody.content[0].text, /AGENTS\.md/);
   } finally {
     await h.cleanup();
   }
+});
+
+test("Windows Explorer 'Path' casing preserves System32/PowerShell and resolves full shell executables", () => {
+  const explorerLikeEnv: NodeJS.ProcessEnv = {
+    SystemRoot: process.env.SystemRoot || "C:\\Windows",
+    ComSpec: process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
+    Path: process.env.PATH || "C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
+  };
+  const merged = getWindowsEnv(explorerLikeEnv);
+  assert.ok(merged.PATH, "Expected canonical PATH key");
+  assert.equal("Path" in merged, false, "Duplicate Path key must be normalized to PATH");
+  const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'ENV_OK'"], {
+    env: merged,
+    encoding: "utf-8",
+    timeout: 5000,
+  });
+  assert.equal(res.error, undefined, `Expected powershell spawn to succeed, got: ${res.error?.message}`);
+  assert.equal(res.status, 0);
+  assert.match(res.stdout, /ENV_OK/);
 });
