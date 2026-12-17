@@ -9,6 +9,12 @@ import { PiToolset } from "./tools";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_VERSION = "2.0.0";
+const DEFAULT_ESTABLISH_IDLE_TTL_MS = 30 * 60 * 1000;
+
+interface EstablishedEntry {
+  epoch: number;
+  lastSeenAt: number;
+}
 
 function tsNow(): string {
   const d = new Date();
@@ -55,7 +61,8 @@ export class PiMCPServer {
 
   public workspaceEpoch = 1;
   private readonly sessions = new Set<string>();
-  private readonly establishedSessions = new Map<string, number>();
+  private readonly establishedClients = new Map<string, EstablishedEntry>();
+  private readonly establishIdleTtlMs: number;
   private readonly activities: ActivityEntry[] = [];
   private readonly httpServer: http.Server;
   private readonly onActivityChange?: () => void;
@@ -65,6 +72,7 @@ export class PiMCPServer {
     skills: SkillRegistry;
     approvals: ApprovalManager;
     onActivityChange?: () => void;
+    establishIdleTtlMs?: number;
   }) {
     this.config = opts.config;
     this.skills = opts.skills;
@@ -72,6 +80,7 @@ export class PiMCPServer {
     this.oauth = new OAuthStore(this.config);
     this.toolset = new PiToolset(this.config, this.skills);
     this.onActivityChange = opts.onActivityChange;
+    this.establishIdleTtlMs = opts.establishIdleTtlMs ?? DEFAULT_ESTABLISH_IDLE_TTL_MS;
 
     this.httpServer = http.createServer((req, res) => {
       this._handleRequest(req, res).catch((err) => {
@@ -119,8 +128,24 @@ export class PiMCPServer {
 
   public bumpWorkspaceEpoch(): number {
     this.workspaceEpoch += 1;
-    this.establishedSessions.clear();
+    this.establishedClients.clear();
     return this.workspaceEpoch;
+  }
+
+  private _clientKeyFromRequest(req: http.IncomingMessage): string {
+    if (this.config.authMode === "none") {
+      return "anonymous";
+    }
+    const authHeader = String(req.headers.authorization || "");
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!token) {
+      return "anonymous";
+    }
+    const oauthRecord = this.oauth.accessTokens[token];
+    if (oauthRecord?.client_id) {
+      return `oauth:${oauthRecord.client_id}`;
+    }
+    return `bearer:${crypto.createHash("sha256").update(token, "utf-8").digest("hex")}`;
   }
 
   public listActivities(): ActivityEntry[] {
@@ -342,7 +367,6 @@ export class PiMCPServer {
         const sid = String(req.headers["mcp-session-id"] || "");
         if (sid) {
           this.sessions.delete(sid);
-          this.establishedSessions.delete(sid);
         }
         this._sendBytes(req, res, 204, Buffer.alloc(0), "text/plain");
         return;
@@ -465,7 +489,7 @@ export class PiMCPServer {
       return;
     }
 
-    const sessionId = String(req.headers["mcp-session-id"] || "").trim() || "default-session";
+    const clientKey = this._clientKeyFromRequest(req);
 
     if (Array.isArray(payload)) {
       const responses: unknown[] = [];
@@ -473,7 +497,7 @@ export class PiMCPServer {
       for (const item of payload) {
         const { response, headers } = await this._dispatchRpc(
           item as Record<string, unknown>,
-          sessionId,
+          clientKey,
         );
         Object.assign(extraHeaders, headers);
         if (response !== null) responses.push(response);
@@ -497,7 +521,7 @@ export class PiMCPServer {
 
     const { response, headers } = await this._dispatchRpc(
       payload as Record<string, unknown>,
-      sessionId,
+      clientKey,
     );
     if (response === null) {
       this._sendBytes(req, res, 202, Buffer.alloc(0), "text/plain", headers);
@@ -508,7 +532,7 @@ export class PiMCPServer {
 
   private async _dispatchRpc(
     rpc: Record<string, unknown>,
-    sessionKey: string,
+    clientKey: string,
   ): Promise<{ response: Record<string, unknown> | null; headers: Record<string, string> }> {
     const method = String(rpc.method || "");
     const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<string, unknown>;
@@ -531,7 +555,6 @@ export class PiMCPServer {
         : SUPPORTED_PROTOCOL_VERSIONS[0];
       const newSid = crypto.randomBytes(16).toString("hex");
       this.sessions.add(newSid);
-      this.establishedSessions.delete("default-session");
       headers["Mcp-Session-Id"] = newSid;
 
       const result = {
@@ -581,16 +604,22 @@ export class PiMCPServer {
         outcome: "pending",
       });
 
-      // 1. Strict Establish Gate per session + workspace epoch
-      const sessionEpoch = this.establishedSessions.get(sessionKey);
-      if (toolName !== "establish" && sessionEpoch !== this.workspaceEpoch) {
+      // 1. Strict Establish Gate per client token + workspace epoch + idle TTL
+      const now = Date.now();
+      const entry = this.establishedClients.get(clientKey);
+      const isEstablished =
+        Boolean(entry) &&
+        entry!.epoch === this.workspaceEpoch &&
+        now - entry!.lastSeenAt < this.establishIdleTtlMs;
+
+      if (toolName !== "establish" && !isEstablished) {
         const msg =
           `Session not established for current workspace (${this.config.rootDir}, epoch ${this.workspaceEpoch}). ` +
           "Call `establish` with `{}` first to receive Antigravity global directives, workspace context, and registered `/skill` CLI commands before calling any other tool.";
         this._updateActivity(actId, {
           outcome: "blocked",
           durationMs: Date.now() - started,
-          detail: "Blocked until establish() runs for the current session/workspace.",
+          detail: "Blocked until establish() runs for the current client/workspace.",
         });
         return {
           response: isNotification
@@ -605,6 +634,10 @@ export class PiMCPServer {
               },
           headers,
         };
+      }
+
+      if (isEstablished && entry) {
+        entry.lastSeenAt = now;
       }
 
       // 2. Security mode policy evaluation
@@ -653,7 +686,10 @@ export class PiMCPServer {
       });
 
       if (toolName === "establish" && !result.isError) {
-        this.establishedSessions.set(sessionKey, this.workspaceEpoch);
+        this.establishedClients.set(clientKey, {
+          epoch: this.workspaceEpoch,
+          lastSeenAt: Date.now(),
+        });
       }
 
       const outcome: ActivityOutcome = result.isError ? "error" : "ok";

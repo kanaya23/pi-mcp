@@ -125,6 +125,7 @@ async function createHarness(opts?: {
   securityMode?: "turbo" | "turbo-guarded" | "request-review";
   includeGlobal?: boolean;
   preseedLegacyFiles?: boolean;
+  establishIdleTtlMs?: number;
 }): Promise<Harness> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-test-"));
   const rootDir = path.join(tmpDir, "workspace");
@@ -223,7 +224,12 @@ async function createHarness(opts?: {
     agentsHome,
   });
   const approvals = new ApprovalManager();
-  const server = new PiMCPServer({ config, skills, approvals });
+  const server = new PiMCPServer({
+    config,
+    skills,
+    approvals,
+    establishIdleTtlMs: opts?.establishIdleTtlMs,
+  });
   const port = await server.start();
 
   return {
@@ -387,6 +393,34 @@ test("Establish gate blocks premature tool calls, injects AGY context, and re-ar
     );
     assert.equal(Boolean((okRead.json.result as { isError?: boolean }).isError), false);
 
+    // Multi-worker cloud MCP client sends a fresh initialize (new Mcp-Session-Id) mid-chat:
+    // established state must persist for the same client without re-asking for establish.
+    const init2 = await rpc(h.port, token, "initialize", {
+      protocolVersion: "2025-06-18",
+      clientInfo: { name: "gemini-worker-2" },
+    });
+    const sid2 = String(init2.headers["mcp-session-id"]);
+    assert.notEqual(sid2, sid);
+
+    const okReadSid2 = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "read", arguments: { path: "AGENTS.md" } },
+      5,
+      sid2,
+    );
+    assert.equal(Boolean((okReadSid2.json.result as { isError?: boolean }).isError), false);
+
+    const okReadNoSid = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "find", arguments: { pattern: "*.md" } },
+      6,
+    );
+    assert.equal(Boolean((okReadNoSid.json.result as { isError?: boolean }).isError), false);
+
     // Re-arming (or workspace switch) bumps epoch and blocks again until establish
     h.server.bumpWorkspaceEpoch();
     const blockedAgain = await rpc(
@@ -394,10 +428,43 @@ test("Establish gate blocks premature tool calls, injects AGY context, and re-ar
       token,
       "tools/call",
       { name: "read", arguments: { path: "AGENTS.md" } },
-      5,
-      sid,
+      7,
+      sid2,
     );
     assert.equal((blockedAgain.json.result as { isError?: boolean }).isError, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("Establish gate re-arms after idle TTL expiration", async () => {
+  const h = await createHarness({ establishIdleTtlMs: 80 });
+  try {
+    const token = h.config.bearerToken;
+    const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
+    const sid = String(init.headers["mcp-session-id"]);
+    await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 2, sid);
+
+    const okRead = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "read", arguments: { path: "AGENTS.md" } },
+      3,
+      sid,
+    );
+    assert.equal(Boolean((okRead.json.result as { isError?: boolean }).isError), false);
+
+    await new Promise((r) => setTimeout(r, 120));
+    const expiredRead = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "read", arguments: { path: "AGENTS.md" } },
+      4,
+      sid,
+    );
+    assert.equal((expiredRead.json.result as { isError?: boolean }).isError, true);
   } finally {
     await h.cleanup();
   }
