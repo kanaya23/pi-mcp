@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import type { ApprovalDecision, ApprovalRequest, SecurityMode } from "../shared/types";
 
@@ -7,6 +8,7 @@ export interface PolicyEvaluation {
   riskLevel?: "destructive" | "review";
   reason?: string;
   summary?: string;
+  allowScopeDir?: string;
 }
 
 const DESTRUCTIVE_BASH_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
@@ -31,8 +33,16 @@ const DESTRUCTIVE_BASH_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     reason: "File truncation via `Clear-Content`",
   },
   {
-    pattern: /\b(format|diskpart|bcdedit|cipher|vssadmin|wbadmin|bootrec)\b/i,
+    pattern: /\b(diskpart|bcdedit|cipher|vssadmin|wbadmin|bootrec)\b/i,
     reason: "Disk, boot, or shadow-copy system modification",
+  },
+  {
+    pattern: /(?:^|[;&|]\s*)format(?:\.com|\.exe)?\s+[a-z]:/im,
+    reason: "Disk formatting or partition wipe command",
+  },
+  {
+    pattern: /\b(format-volume|clear-disk|initialize-disk)\b/i,
+    reason: "Disk formatting or partition wipe command",
   },
   {
     pattern: /\breg(\.exe)?\s+(delete|add|import)\b/i,
@@ -105,6 +115,35 @@ function isSensitivePath(resolvedPath: string): boolean {
   return SENSITIVE_PATH_PATTERNS.some((rx) => rx.test(resolvedPath));
 }
 
+function normalizePathKey(resolvedPath: string): string {
+  const abs = path.resolve(resolvedPath);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
+function isInsideAnyDir(targetPath: string, dirs?: ReadonlySet<string>): boolean {
+  if (!dirs || dirs.size === 0) return false;
+  for (const dir of dirs) {
+    if (isInsideDir(targetPath, dir)) return true;
+  }
+  return false;
+}
+
+function isFileInSet(targetPath: string, files?: ReadonlySet<string>): boolean {
+  if (!files || files.size === 0) return false;
+  return files.has(normalizePathKey(targetPath));
+}
+
+function scopeDirForReadTarget(target: string): string {
+  try {
+    if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+      return target;
+    }
+  } catch {
+    // fallback to dirname
+  }
+  return path.dirname(target);
+}
+
 export function detectDestructiveBash(command: string): string | null {
   for (const rule of DESTRUCTIVE_BASH_PATTERNS) {
     if (rule.pattern.test(command)) {
@@ -117,10 +156,32 @@ export function detectDestructiveBash(command: string): string | null {
 export function evaluateToolCall(
   toolName: string,
   args: Record<string, unknown>,
-  opts: { securityMode: SecurityMode; rootDir: string; unrestricted: boolean },
+  opts: {
+    securityMode: SecurityMode;
+    rootDir: string;
+    unrestricted: boolean;
+    sessionAllowedDirs?: ReadonlySet<string>;
+    sessionCreatedFiles?: ReadonlySet<string>;
+  },
 ): PolicyEvaluation {
   if (toolName === "establish" || toolName === "skill" || toolName === "parallel") {
     return { action: "allow" };
+  }
+
+  if (toolName === "task") {
+    const action = String(args.action ?? "list").toLowerCase();
+    if (action !== "kill") {
+      return { action: "allow" };
+    }
+    if (opts.securityMode === "turbo" || opts.securityMode === "turbo-guarded") {
+      return { action: "allow" };
+    }
+    return {
+      action: "ask",
+      riskLevel: "review",
+      reason: "Request Review requires approval for `task(action='kill')`",
+      summary: `task kill ${String(args.id ?? "")}`,
+    };
   }
 
   if (opts.securityMode === "turbo") {
@@ -130,7 +191,7 @@ export function evaluateToolCall(
   if (opts.securityMode === "request-review") {
     if (toolName === "read" || toolName === "find" || toolName === "grep") {
       const target = resolveCandidate(String(args.path ?? ""), opts.rootDir);
-      if (isInsideDir(target, opts.rootDir)) {
+      if (isInsideDir(target, opts.rootDir) || isInsideAnyDir(target, opts.sessionAllowedDirs)) {
         return { action: "allow" };
       }
       return {
@@ -138,6 +199,16 @@ export function evaluateToolCall(
         riskLevel: "review",
         reason: "Out-of-workspace read in Request Review mode",
         summary: `${toolName}: ${target}`,
+        allowScopeDir: scopeDirForReadTarget(target),
+      };
+    }
+
+    if (toolName === "bash" && args.elevated === true) {
+      return {
+        action: "ask",
+        riskLevel: "destructive",
+        reason: "Administrator (UAC) privilege elevation requested",
+        summary: formatSummary(toolName, args),
       };
     }
 
@@ -157,14 +228,6 @@ export function evaluateToolCall(
 
   if (toolName === "write" || toolName === "edit") {
     const target = resolveCandidate(String(args.path ?? ""), opts.rootDir);
-    if (!isInsideDir(target, opts.rootDir)) {
-      return {
-        action: "ask",
-        riskLevel: "destructive",
-        reason: "Writing outside the active workspace root",
-        summary: `${toolName}: ${target}`,
-      };
-    }
     if (isSensitivePath(target)) {
       return {
         action: "ask",
@@ -173,7 +236,19 @@ export function evaluateToolCall(
         summary: `${toolName}: ${target}`,
       };
     }
-    return { action: "allow" };
+    if (toolName === "edit" && isFileInSet(target, opts.sessionCreatedFiles)) {
+      return { action: "allow" };
+    }
+    if (isInsideDir(target, opts.rootDir) || isInsideAnyDir(target, opts.sessionAllowedDirs)) {
+      return { action: "allow" };
+    }
+    return {
+      action: "ask",
+      riskLevel: "destructive",
+      reason: "Writing outside the active workspace root",
+      summary: `${toolName}: ${target}`,
+      allowScopeDir: path.dirname(target),
+    };
   }
 
   if (toolName === "bash") {
@@ -187,13 +262,22 @@ export function evaluateToolCall(
       }
     }
     const combinedPreview = cmdList.join(" ; ");
+    if (args.elevated === true) {
+      return {
+        action: "ask",
+        riskLevel: "destructive",
+        reason: "Administrator (UAC) privilege elevation requested",
+        summary: combinedPreview.slice(0, 180) || "elevated command",
+      };
+    }
     const cwd = resolveCandidate(String(args.cwd ?? ""), opts.rootDir);
-    if (!isInsideDir(cwd, opts.rootDir)) {
+    if (!isInsideDir(cwd, opts.rootDir) && !isInsideAnyDir(cwd, opts.sessionAllowedDirs)) {
       return {
         action: "ask",
         riskLevel: "destructive",
         reason: "Executing command outside the active workspace root",
         summary: `cwd=${cwd} | ${combinedPreview.slice(0, 120)}`,
+        allowScopeDir: cwd,
       };
     }
     for (const cmd of cmdList) {
@@ -255,6 +339,7 @@ export class ApprovalManager {
     reason: string,
     summary: string,
     timeoutMs = 90_000,
+    allowScopeDir?: string,
   ): Promise<ApprovalDecision> {
     const id = crypto.randomBytes(8).toString("hex");
     const createdAt = Date.now();
@@ -265,6 +350,7 @@ export class ApprovalManager {
       reason,
       summary,
       argsPreview: JSON.stringify(args, null, 2),
+      allowScopeDir,
       createdAt,
       expiresAt: createdAt + timeoutMs,
     };
@@ -287,13 +373,22 @@ export class ApprovalManager {
     });
   }
 
-  public resolveApproval(id: string, approved: boolean, note?: string): boolean {
+  public resolveApproval(
+    id: string,
+    approved: boolean,
+    note?: string,
+    allowScopeDir?: string,
+  ): boolean {
     const entry = this.pending.get(id);
     if (!entry) return false;
     clearTimeout(entry.timer);
     this.pending.delete(id);
     this.onChange?.();
-    entry.resolve({ approved, note: note?.trim() || undefined });
+    entry.resolve({
+      approved,
+      note: note?.trim() || undefined,
+      allowScopeDir: allowScopeDir?.trim() || undefined,
+    });
     return true;
   }
 

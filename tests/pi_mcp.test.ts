@@ -10,7 +10,7 @@ import test from "node:test";
 import zlib from "node:zlib";
 import { Config } from "../src/main/config";
 import { FlightRecorder } from "../src/main/flight_recorder";
-import { ApprovalManager, detectDestructiveBash } from "../src/main/security";
+import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src/main/security";
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
 import { getWindowsEnv } from "../src/main/tools";
@@ -250,7 +250,11 @@ async function createHarness(opts?: {
     port,
     cleanup: async () => {
       await server.stop();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 });
+      } catch {
+        // best-effort temp cleanup on Windows handle release lag
+      }
     },
   };
 }
@@ -879,4 +883,268 @@ test("Windows Explorer 'Path' casing preserves System32/PowerShell and resolves 
   assert.equal(res.error, undefined, `Expected powershell spawn to succeed, got: ${res.error?.message}`);
   assert.equal(res.status, 0);
   assert.match(res.stdout, /ENV_OK/);
+});
+
+test("Security guard false-positives fixed, elevated UAC gated, and session-scoped folder/file approvals", async () => {
+  // False positives removed
+  assert.equal(detectDestructiveBash("wt.exe export F:\\ --format csv -o out.csv"), null);
+  assert.equal(detectDestructiveBash("Get-CimInstance Win32_Process | Format-List"), null);
+  assert.equal(detectDestructiveBash("Get-Process | Format-Table -AutoSize"), null);
+  assert.equal(detectDestructiveBash("python -c \"print('{0}'.format(1))\""), null);
+
+  // Real disk formatting & elevated requests still gated
+  assert.ok(detectDestructiveBash("format D: /fs:NTFS /q"));
+  assert.ok(detectDestructiveBash("echo y | format.com E: /q"));
+  assert.ok(detectDestructiveBash("Format-Volume -DriveLetter E -FileSystem NTFS"));
+  assert.ok(detectDestructiveBash("Clear-Disk -Number 2"));
+
+  const h = await createHarness({ securityMode: "turbo-guarded" });
+  try {
+    h.config.setUnrestricted(true);
+    const token = h.config.bearerToken;
+    const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
+    const sid = String(init.headers["mcp-session-id"]);
+    await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 2, sid);
+
+    // --format csv and Format-List execute in turbo-guarded without blocking for approval
+    const fmtCmd = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "bash",
+        arguments: { command: "Write-Output 'ok --format csv' | Format-List" },
+      },
+      3,
+      sid,
+    );
+    assert.equal(Boolean((fmtCmd.json.result as { isError?: boolean }).isError), false);
+    assert.equal(h.approvals.listPending().length, 0);
+
+    // elevated: true pauses for destructive UAC approval in turbo-guarded
+    const elevEval = evaluateToolCall(
+      "bash",
+      { command: "whoami", elevated: true },
+      { securityMode: "turbo-guarded", rootDir: h.rootDir, unrestricted: true },
+    );
+    assert.equal(elevEval.action, "ask");
+    assert.equal(elevEval.riskLevel, "destructive");
+    assert.match(elevEval.reason || "", /elevation/i);
+
+    // Out-of-workspace write pauses with allowScopeDir; approving with allowScopeDir allows folder for session
+    const outsideDir = path.join(h.tmpDir, "outside_work");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const outFile = path.join(outsideDir, "script.ps1");
+
+    const writePromise = rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "write", arguments: { path: outFile, content: "line1\nline2\n" } },
+      4,
+      sid,
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const pend = h.approvals.listPending();
+    assert.equal(pend.length, 1);
+    assert.equal(pend[0].allowScopeDir, outsideDir);
+    h.approvals.resolveApproval(pend[0].id, true, undefined, pend[0].allowScopeDir);
+    const writeRes = await writePromise;
+    assert.equal(Boolean((writeRes.json.result as { isError?: boolean }).isError), false);
+
+    // Second file in same allowed folder & editing created file proceed without prompting
+    const outFile2 = path.join(outsideDir, "second.ps1");
+    const write2 = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "write", arguments: { path: outFile2, content: "alpha\nbeta\ngamma\n" } },
+      5,
+      sid,
+    );
+    assert.equal(Boolean((write2.json.result as { isError?: boolean }).isError), false);
+    assert.equal(h.approvals.listPending().length, 0);
+
+    // New Session resets sessionAllowedDirs & sessionCreatedFiles
+    h.server.resetSession();
+    await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 6, sid);
+    const editAfterReset = rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "edit", arguments: { path: outFile, oldText: "line1", newText: "LINE_ONE" } },
+      7,
+      sid,
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const pendAfterReset = h.approvals.listPending();
+    assert.equal(pendAfterReset.length, 1);
+    h.approvals.resolveApproval(pendAfterReset[0].id, false, "denied after reset");
+    const deniedAfterReset = await editAfterReset;
+    assert.equal((deniedAfterReset.json.result as { isError?: boolean }).isError, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("Multi-hunk atomic edit, drive-root write safety, POSIX heredoc via PowerShell, and background task tool", async () => {
+  const h = await createHarness({ securityMode: "turbo" });
+  try {
+    const token = h.config.bearerToken;
+    const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
+    const sid = String(init.headers["mcp-session-id"]);
+
+    const toolsList = await rpc(h.port, token, "tools/list", {}, 1, sid);
+    const toolNames = (toolsList.json.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+    assert.ok(toolNames.includes("task"), "Expected `task` tool in tools/list");
+    assert.equal(toolNames.length, 11);
+
+    await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 2, sid);
+
+    // 1. Atomic multi-hunk edit: failing second hunk must leave original untouched
+    const targetFile = path.join(h.rootDir, "multi.txt");
+    await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "write", arguments: { path: "multi.txt", content: "one\ntwo\nthree\nfour\n" } },
+      3,
+      sid,
+    );
+    const failedMulti = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "edit",
+        arguments: {
+          path: "multi.txt",
+          edits: [
+            { oldText: "one", newText: "ONE" },
+            { oldText: "DOES_NOT_EXIST", newText: "X" },
+          ],
+        },
+      },
+      4,
+      sid,
+    );
+    assert.equal((failedMulti.json.result as { isError?: boolean }).isError, true);
+    assert.equal(fs.readFileSync(targetFile, "utf-8"), "one\ntwo\nthree\nfour\n");
+
+    // Passing multi-hunk edit applies all hunks in one call
+    const okMulti = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "edit",
+        arguments: {
+          path: "multi.txt",
+          edits: [
+            { oldText: "one", newText: "ONE" },
+            { oldText: "three", newText: "THREE" },
+          ],
+        },
+      },
+      5,
+      sid,
+    );
+    assert.equal(Boolean((okMulti.json.result as { isError?: boolean }).isError), false);
+    assert.equal(fs.readFileSync(targetFile, "utf-8"), "ONE\ntwo\nTHREE\nfour\n");
+
+    // 2. POSIX heredoc with Windows backslash string succeeds on first attempt even when shell='powershell'
+    const heredocRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "bash",
+        arguments: {
+          shell: "powershell",
+          command: "python - << 'EOF'\nval = 'F:\\\\'\nprint('HEREDOC_OK', repr(val))\nEOF",
+        },
+      },
+      6,
+      sid,
+    );
+    const heredocBody = heredocRes.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(Boolean(heredocBody.isError), false, heredocBody.content[0].text);
+    assert.match(heredocBody.content[0].text, /HEREDOC_OK/);
+
+    // 3. Background task auto-transition via short wait_ms + task(wait/list/kill)
+    const bgRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "bash",
+        arguments: {
+          command: "Write-Output 'BG_START'; Start-Sleep -Milliseconds 1200; Write-Output 'BG_END'",
+          wait_ms: 250,
+          timeout: 30,
+        },
+      },
+      7,
+      sid,
+    );
+    const bgBody = bgRes.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(Boolean(bgBody.isError), false);
+    const match = bgBody.content[0].text.match(/task_id=(task_[a-f0-9]+)/);
+    assert.ok(match, `Expected background task_id, got: ${bgBody.content[0].text}`);
+    const taskId = match[1];
+
+    const listRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "task", arguments: { action: "list" } },
+      8,
+      sid,
+    );
+    assert.match((listRes.json.result as { content: Array<{ text: string }> }).content[0].text, new RegExp(taskId));
+
+    const waitRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "task", arguments: { action: "wait", id: taskId, wait_ms: 10000 } },
+      9,
+      sid,
+    );
+    const waitTxt = (waitRes.json.result as { content: Array<{ text: string }> }).content[0].text;
+    assert.match(waitTxt, /status=completed/);
+    assert.match(waitTxt, /BG_START/);
+    assert.match(waitTxt, /BG_END/);
+
+    // 4. Long-running background task can be killed via task(action='kill')
+    const longRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "bash",
+        arguments: {
+          command: "Start-Sleep -Seconds 30",
+          background: true,
+        },
+      },
+      10,
+      sid,
+    );
+    const longMatch = (longRes.json.result as { content: Array<{ text: string }> }).content[0].text.match(
+      /task_id=(task_[a-f0-9]+)/,
+    );
+    assert.ok(longMatch);
+    const killRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "task", arguments: { action: "kill", id: longMatch[1] } },
+      11,
+      sid,
+    );
+    assert.match((killRes.json.result as { content: Array<{ text: string }> }).content[0].text, /status=killed/);
+  } finally {
+    await h.cleanup();
+  }
 });

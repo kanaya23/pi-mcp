@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import path from "node:path";
 import type { ActivityEntry, ActivityOutcome } from "../shared/types";
 import { Config } from "./config";
 import { FlightRecorder } from "./flight_recorder";
@@ -28,6 +29,7 @@ function summarizeArgs(toolName: string, args: Record<string, unknown>): string 
     return `${count} parallel calls`;
   }
   if (toolName === "skill") return `/${String(args.name ?? "").replace(/^\/+/, "")}`;
+  if (toolName === "task") return `${String(args.action ?? "list")}${args.id ? ` ${String(args.id)}` : ""}`;
   if (toolName === "establish") return "Initialize AGY context & skills";
   if (args.path) return String(args.path);
   if (args.pattern) return String(args.pattern);
@@ -67,6 +69,9 @@ export class PiMCPServer {
   public sessionEstablished = false;
   public readonly recorder?: FlightRecorder;
   private readonly sessions = new Set<string>();
+  private readonly sseStreams = new Set<http.ServerResponse>();
+  private readonly sessionAllowedDirs = new Set<string>();
+  private readonly sessionCreatedFiles = new Set<string>();
   private readonly activities: ActivityEntry[] = [];
   private readonly httpServer: http.Server;
   private readonly onActivityChange?: () => void;
@@ -123,7 +128,9 @@ export class PiMCPServer {
   }
 
   public stop(): Promise<void> {
+    this.toolset.killAllTasks();
     this.approvals.cancelAll("Pi-MCP Mediator stopped.");
+    this.sseStreams.clear();
     return new Promise((resolve) => {
       this.httpServer.close(() => resolve());
       this.httpServer.closeAllConnections?.();
@@ -133,12 +140,16 @@ export class PiMCPServer {
   public bumpWorkspaceEpoch(): number {
     this.workspaceEpoch += 1;
     this.sessionEstablished = false;
+    this.sessionAllowedDirs.clear();
+    this.sessionCreatedFiles.clear();
     return this.workspaceEpoch;
   }
 
   public resetSession(): number {
     this.workspaceEpoch += 1;
     this.sessionEstablished = false;
+    this.sessionAllowedDirs.clear();
+    this.sessionCreatedFiles.clear();
     this.activities.length = 0;
     this.onActivityChange?.();
     return this.workspaceEpoch;
@@ -336,20 +347,28 @@ export class PiMCPServer {
           Connection: "keep-alive",
         });
         res.write(": connected\n\n");
+        this.sseStreams.add(res);
         const ping = setInterval(() => {
           if (res.destroyed || res.writableEnded) {
             clearInterval(ping);
+            this.sseStreams.delete(res);
             return;
           }
           try {
             res.write(": ping\n\n");
           } catch {
             clearInterval(ping);
+            this.sseStreams.delete(res);
           }
         }, 15_000);
         ping.unref();
-        req.on("close", () => clearInterval(ping));
-        res.on("close", () => clearInterval(ping));
+        const cleanupSse = () => {
+          clearInterval(ping);
+          this.sseStreams.delete(res);
+        };
+        req.on("close", cleanupSse);
+        res.on("close", cleanupSse);
+        res.on("error", cleanupSse);
         return;
       }
 
@@ -629,10 +648,24 @@ export class PiMCPServer {
         };
       }
 
-      const result =
-        toolName === "parallel"
-          ? await this._executeParallelTool(toolArgs)
-          : await this._executeSingleGatedTool(toolName, toolArgs);
+      const meta =
+        params._meta && typeof params._meta === "object"
+          ? (params._meta as Record<string, unknown>)
+          : undefined;
+      const rawToken = meta?.progressToken;
+      const progressToken =
+        typeof rawToken === "string" || typeof rawToken === "number" ? rawToken : undefined;
+      const stopHeartbeat = this._startProgressHeartbeat(progressToken, toolName);
+
+      let result: ToolResult;
+      try {
+        result =
+          toolName === "parallel"
+            ? await this._executeParallelTool(toolArgs)
+            : await this._executeSingleGatedTool(toolName, toolArgs);
+      } finally {
+        stopHeartbeat();
+      }
 
       if (toolName === "establish" && !result.isError) {
         this.sessionEstablished = true;
@@ -733,6 +766,43 @@ export class PiMCPServer {
     };
   }
 
+  private _startProgressHeartbeat(
+    progressToken: string | number | undefined,
+    label: string,
+  ): () => void {
+    if (progressToken === undefined || progressToken === "") {
+      return () => undefined;
+    }
+    let progress = 0;
+    const timer = setInterval(() => {
+      if (this.sseStreams.size === 0) return;
+      progress += 1;
+      const payload = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: {
+          progressToken,
+          progress,
+          message: `Pi-MCP running ${label} (${progress * 10}s)...`,
+        },
+      });
+      const frame = `event: message\ndata: ${payload}\n\n`;
+      for (const stream of this.sseStreams) {
+        if (stream.destroyed || stream.writableEnded) {
+          this.sseStreams.delete(stream);
+          continue;
+        }
+        try {
+          stream.write(frame);
+        } catch {
+          this.sseStreams.delete(stream);
+        }
+      }
+    }, 10_000);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }
+
   private async _executeSingleGatedTool(
     toolName: string,
     toolArgs: Record<string, unknown>,
@@ -754,12 +824,15 @@ export class PiMCPServer {
       securityMode: this.config.securityMode,
       rootDir: this.config.rootDir,
       unrestricted: this.config.unrestricted,
+      sessionAllowedDirs: this.sessionAllowedDirs,
+      sessionCreatedFiles: this.sessionCreatedFiles,
     });
     this.recorder?.boundary("security_gate", {
       toolName,
       action: evaluation.action,
       riskLevel: evaluation.riskLevel,
       reason: evaluation.reason,
+      allowScopeDir: evaluation.allowScopeDir,
     });
 
     if (evaluation.action === "ask") {
@@ -769,6 +842,8 @@ export class PiMCPServer {
         evaluation.riskLevel || "review",
         evaluation.reason || "User confirmation required.",
         evaluation.summary || summary,
+        90_000,
+        evaluation.allowScopeDir,
       );
       if (!decision.approved) {
         const reasonMsg = decision.note
@@ -785,11 +860,24 @@ export class PiMCPServer {
           content: [{ type: "text", text: reasonMsg }],
         };
       }
+      if (decision.allowScopeDir) {
+        this.sessionAllowedDirs.add(path.resolve(decision.allowScopeDir));
+      }
     }
 
     const result = await this.toolset.callTool(toolName, toolArgs, {
       workspaceEpoch: this.workspaceEpoch,
     });
+
+    if (toolName === "write" && !result.isError) {
+      try {
+        const created = this.toolset.resolvePath(String(toolArgs.path ?? ""));
+        const key = process.platform === "win32" ? created.toLowerCase() : created;
+        this.sessionCreatedFiles.add(key);
+      } catch {
+        // ignore path resolution failures
+      }
+    }
 
     const outcome: ActivityOutcome = result.isError ? "error" : "ok";
     const firstText = result.content.find((c) => c.type === "text")?.text;

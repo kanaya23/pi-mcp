@@ -375,11 +375,14 @@ function registerIpcHandlers(): void {
     return buildState();
   });
 
-  ipcMain.handle("pi:resolveApproval", (_e, id: string, approved: boolean, note?: string) => {
-    approvals.resolveApproval(id, Boolean(approved), note);
-    emitState();
-    return buildState();
-  });
+  ipcMain.handle(
+    "pi:resolveApproval",
+    (_e, id: string, approved: boolean, note?: string, allowScopeDir?: string) => {
+      approvals.resolveApproval(id, Boolean(approved), note, allowScopeDir);
+      emitState();
+      return buildState();
+    },
+  );
 
   ipcMain.handle("pi:readSkillDocument", (_e, name: string) => {
     return skills.readSkill(name);

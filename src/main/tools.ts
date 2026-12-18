@@ -85,7 +85,10 @@ function globToRegex(glob: string, caseInsensitive: boolean): RegExp {
 }
 
 function atomicWriteText(targetPath: string, content: string): void {
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const parentDir = path.dirname(targetPath);
+  if (parentDir && !fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true });
+  }
   const tmp = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, content, "utf-8");
   fs.renameSync(tmp, targetPath);
@@ -174,6 +177,205 @@ interface ExecResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+}
+
+export type TaskStatus = "running" | "completed" | "failed" | "timed_out" | "killed";
+
+interface BackgroundTask {
+  id: string;
+  command: string;
+  shell: string;
+  cwd: string;
+  status: TaskStatus;
+  pid?: number;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  startedAt: number;
+  endedAt?: number;
+  timeoutMs: number;
+  kill: () => void;
+  waitForFinish: (maxWaitMs: number) => Promise<boolean>;
+}
+
+const MAX_TASK_BUFFER_CHARS = 512_000;
+const MAX_STORED_TASKS = 50;
+
+function appendCapped(buf: string, chunk: string): string {
+  const next = buf + chunk;
+  if (next.length <= MAX_TASK_BUFFER_CHARS) return next;
+  return next.slice(next.length - MAX_TASK_BUFFER_CHARS);
+}
+
+function tailText(text: string, maxBytes: number): string {
+  const b = Buffer.from(text, "utf-8");
+  if (b.length <= maxBytes) return text;
+  return `...[truncated ${b.length - maxBytes} bytes]...\n` + b.subarray(b.length - maxBytes).toString("utf-8");
+}
+
+function hasPosixHeredoc(command: string): boolean {
+  return /<<-?\s*['"]?[A-Za-z_][A-Za-z0-9_]*['"]?/.test(command) && !/@['"]\r?\n/.test(command);
+}
+
+class BackgroundTaskManager {
+  private readonly tasks = new Map<string, BackgroundTask>();
+
+  public start(opts: {
+    command: string;
+    shell: string;
+    exe: string;
+    args: string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    timeoutMs: number;
+    onCleanup?: () => void;
+  }): BackgroundTask {
+    const id = `task_${crypto.randomBytes(4).toString("hex")}`;
+    let cleaned = false;
+    const runCleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        opts.onCleanup?.();
+      } catch {
+        // ignore cleanup failure
+      }
+    };
+
+    const waiters = new Set<() => void>();
+    const notifyWaiters = () => {
+      for (const w of waiters) w();
+      waiters.clear();
+    };
+
+    const child = spawn(opts.exe, opts.args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const task: BackgroundTask = {
+      id,
+      command: opts.command,
+      shell: opts.shell,
+      cwd: opts.cwd,
+      status: "running",
+      pid: child.pid,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      startedAt: Date.now(),
+      timeoutMs: opts.timeoutMs,
+      kill: () => {
+        if (task.status !== "running") return;
+        task.status = "killed";
+        if (child.pid) {
+          killProcessTree(child.pid);
+        } else {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      },
+      waitForFinish: (maxWaitMs: number) => {
+        if (task.status !== "running") return Promise.resolve(true);
+        return new Promise<boolean>((resolve) => {
+          let done = false;
+          const onFinish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(waitTimer);
+            waiters.delete(onFinish);
+            resolve(true);
+          };
+          const waitTimer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            waiters.delete(onFinish);
+            resolve(task.status !== "running");
+          }, Math.max(10, maxWaitMs));
+          waitTimer.unref?.();
+          waiters.add(onFinish);
+        });
+      },
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      if (task.status !== "running") return;
+      task.status = "timed_out";
+      if (child.pid) {
+        killProcessTree(child.pid);
+      } else {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, opts.timeoutMs);
+    timeoutTimer.unref?.();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      task.stdout = appendCapped(task.stdout, chunk.toString("utf-8"));
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      task.stderr = appendCapped(task.stderr, chunk.toString("utf-8"));
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timeoutTimer);
+      task.stderr = appendCapped(task.stderr, err.message);
+      task.exitCode = 1;
+      if (task.status === "running") task.status = "failed";
+      task.endedAt = Date.now();
+      runCleanup();
+      notifyWaiters();
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timeoutTimer);
+      task.exitCode = code ?? 1;
+      if (task.status === "running") {
+        task.status = task.exitCode === 0 ? "completed" : "failed";
+      }
+      task.endedAt = Date.now();
+      runCleanup();
+      notifyWaiters();
+    });
+
+    this.tasks.set(id, task);
+    this._prune();
+    return task;
+  }
+
+  public get(id: string): BackgroundTask | undefined {
+    return this.tasks.get(id);
+  }
+
+  public list(): BackgroundTask[] {
+    return Array.from(this.tasks.values()).sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  public killAll(): void {
+    for (const t of this.tasks.values()) {
+      if (t.status === "running") {
+        t.kill();
+      }
+    }
+  }
+
+  private _prune(): void {
+    if (this.tasks.size <= MAX_STORED_TASKS) return;
+    for (const [id, t] of this.tasks.entries()) {
+      if (t.status !== "running") {
+        this.tasks.delete(id);
+        if (this.tasks.size <= MAX_STORED_TASKS) break;
+      }
+    }
+  }
 }
 
 function killProcessTree(pid: number): void {
@@ -362,11 +564,16 @@ export class PiToolset {
   public readonly config: Config;
   public readonly skills: SkillRegistry;
   public readonly recorder?: FlightRecorder;
+  public readonly tasks = new BackgroundTaskManager();
 
   constructor(config: Config, skills: SkillRegistry, recorder?: FlightRecorder) {
     this.config = config;
     this.skills = skills;
     this.recorder = recorder;
+  }
+
+  public killAllTasks(): void {
+    this.tasks.killAll();
   }
 
   public getSystemInstructions(): string {
@@ -377,8 +584,8 @@ export class PiToolset {
         : `Jailed workspace: ${this.config.rootDir}`;
     return [
       `You are connected to Pi-MCP Mediator on Windows (${mode}, security=${this.config.securityMode}).`,
-      "IMPORTANT: Before calling any other tool (`read`, `find`, `grep`, `write`, `edit`, `bash`, `screenshot`), you MUST call `establish` first to receive Antigravity global instructions and registered `/skill` commands.",
-      "Prefer CLI workflows via `bash` guided by `skill(name)` over slow sequential tool loops.",
+      "IMPORTANT: Before calling any other tool (`read`, `find`, `grep`, `write`, `edit`, `bash`, `screenshot`, `task`, `parallel`), you MUST call `establish` first to receive Antigravity global instructions and registered `/skill` commands.",
+      "Prefer CLI workflows via `bash` guided by `skill(name)` and `parallel` batching over slow sequential tool loops. Long commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task(action='wait'|'status'|'kill')`; pass `elevated: true` on `bash` when UAC Admin rights are needed.",
     ].join("\n");
   }
 
@@ -594,7 +801,7 @@ export class PiToolset {
         {
           name: "edit",
           description:
-            "Make a surgical edit to an existing file by replacing an exact text block (`oldText`) with `newText`. Fails if `oldText` is not found or matches multiple locations.",
+            "Make one or more surgical edits to an existing file. Pass single (`oldText`, `newText`) or `edits: [{ oldText, newText }, ...]`. Every `oldText` must match uniquely; applied atomically so partial failure leaves disk untouched.",
           annotations: {
             title: "Edit File",
             readOnlyHint: false,
@@ -611,20 +818,32 @@ export class PiToolset {
               },
               oldText: {
                 type: "string",
-                description: "Exact text to find and replace (must match uniquely).",
+                description: "Exact text to find and replace (for single edit).",
               },
               newText: {
                 type: "string",
-                description: "Replacement text.",
+                description: "Replacement text (for single edit).",
+              },
+              edits: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    oldText: { type: "string" },
+                    newText: { type: "string" },
+                  },
+                  required: ["oldText", "newText"],
+                },
+                description: "Optional list of sequential edits to apply atomically in one call.",
               },
             },
-            required: ["path", "oldText", "newText"],
+            required: ["path"],
           },
         },
         {
           name: "bash",
           description:
-            "Execute shell command(s) on the local Windows PC (smart routing across UTF-8 PowerShell .ps1, cmd.exe, and Git Bash). Supports running multiple `commands` in parallel.",
+            "Execute shell command(s) on the local Windows PC (smart routing across UTF-8 PowerShell .ps1, cmd.exe, and Git Bash). Long single commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task`. Supports `elevated: true` (UAC) and parallel `commands[]`.",
           annotations: {
             title: "Run Shell Command",
             readOnlyHint: false,
@@ -655,9 +874,24 @@ export class PiToolset {
               },
               timeout: {
                 type: "integer",
-                description: `Timeout in seconds per command (default: ${this.config.defaultBashTimeout}, max: 300).`,
+                description: `Timeout in seconds per command (default: ${this.config.defaultBashTimeout}, max: 600).`,
                 minimum: 1,
-                maximum: 300,
+                maximum: 600,
+              },
+              wait_ms: {
+                type: "integer",
+                description:
+                  "Max ms to wait synchronously for a single `command` before returning a background `task_id` (default: 25000, 0 = wait up to timeout).",
+                minimum: 0,
+                maximum: 600000,
+              },
+              background: {
+                type: "boolean",
+                description: "If true, return immediately (~500ms) with a background `task_id`.",
+              },
+              elevated: {
+                type: "boolean",
+                description: "Windows only: request Administrator (UAC) elevation via RunAs.",
               },
             },
           },
@@ -665,44 +899,85 @@ export class PiToolset {
       );
     }
 
-    tools.push({
-      name: "parallel",
-      description:
-        "Execute multiple independent tool calls concurrently in one turn (`read`, `find`, `grep`, `skill`, `bash`, `write`, `edit`, `screenshot`). Every child call obeys the active security mode.",
-      annotations: {
-        title: "Run Tools in Parallel",
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true,
-      },
-      inputSchema: {
-        type: "object",
-        properties: {
-          calls: {
-            type: "array",
-            minItems: 1,
-            maxItems: 20,
-            items: {
-              type: "object",
-              properties: {
-                name: { type: "string", description: "Tool name to execute." },
-                arguments: { type: "object", description: "Tool arguments object." },
-              },
-              required: ["name"],
-            },
-            description: "List of tool calls (1 to 20) to run concurrently.",
-          },
-          max_concurrency: {
-            type: "integer",
-            minimum: 1,
-            maximum: 20,
-            description: "Maximum concurrent workers (default: 8).",
-          },
+    tools.push(
+      {
+        name: "task",
+        description:
+          "Manage background `bash` tasks: list active/recent tasks, inspect status and recent output, wait for completion, or kill a running task.",
+        annotations: {
+          title: "Manage Background Tasks",
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false,
         },
-        required: ["calls"],
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: ["list", "status", "wait", "kill"],
+              description: "Action to perform on background tasks.",
+            },
+            id: {
+              type: "string",
+              description: "Task ID returned by `bash` (required for status/wait/kill).",
+            },
+            wait_ms: {
+              type: "integer",
+              description: "Max ms to wait when action='wait' (default: 15000, max: 45000).",
+              minimum: 100,
+              maximum: 45000,
+            },
+            tail_bytes: {
+              type: "integer",
+              description: "Max tail bytes of stdout/stderr to show (default: 12000).",
+              minimum: 256,
+              maximum: 40000,
+            },
+          },
+          required: ["action"],
+        },
       },
-    });
+      {
+        name: "parallel",
+        description:
+          "Execute multiple independent tool calls concurrently in one turn (`read`, `find`, `grep`, `skill`, `bash`, `write`, `edit`, `screenshot`, `task`). Every child call obeys the active security mode.",
+        annotations: {
+          title: "Run Tools in Parallel",
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            calls: {
+              type: "array",
+              minItems: 1,
+              maxItems: 20,
+              items: {
+                type: "object",
+                properties: {
+                  name: { type: "string", description: "Tool name to execute." },
+                  arguments: { type: "object", description: "Tool arguments object." },
+                },
+                required: ["name"],
+              },
+              description: "List of tool calls (1 to 20) to run concurrently.",
+            },
+            max_concurrency: {
+              type: "integer",
+              minimum: 1,
+              maximum: 20,
+              description: "Maximum concurrent workers (default: 8).",
+            },
+          },
+          required: ["calls"],
+        },
+      },
+    );
 
     return tools;
   }
@@ -754,6 +1029,8 @@ export class PiToolset {
         case "bash":
           this._requireWritable();
           return await this._toolBash(args);
+        case "task":
+          return await this._toolTask(args);
         case "screenshot":
           return await this._toolScreenshot(args);
         default:
@@ -1099,44 +1376,74 @@ export class PiToolset {
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
       throw new Error(`File not found: ${target}`);
     }
-    const oldText = String(args.oldText ?? "");
-    const newText = String(args.newText ?? "");
-    if (!oldText) throw new Error("`oldText` must not be empty.");
+
+    const editList: Array<{ oldText: string; newText: string }> = [];
+    if (Array.isArray(args.edits) && args.edits.length > 0) {
+      for (const rawItem of args.edits) {
+        if (!rawItem || typeof rawItem !== "object") {
+          throw new Error("Each entry in `edits` must be an object with `oldText` and `newText`.");
+        }
+        const item = rawItem as Record<string, unknown>;
+        editList.push({
+          oldText: String(item.oldText ?? ""),
+          newText: String(item.newText ?? ""),
+        });
+      }
+    } else {
+      editList.push({
+        oldText: String(args.oldText ?? ""),
+        newText: String(args.newText ?? ""),
+      });
+    }
+
+    for (let i = 0; i < editList.length; i += 1) {
+      if (!editList[i].oldText) {
+        throw new Error(`Edit ${i + 1}/${editList.length}: \`oldText\` must not be empty.`);
+      }
+    }
 
     const original = fs.readFileSync(target, "utf-8");
-    let effectiveOld = oldText;
-    let effectiveNew = newText;
+    let updated = original;
 
-    let count = original.split(effectiveOld).length - 1;
-    if (count === 0 && original.includes("\r\n") && !oldText.includes("\r\n")) {
-      effectiveOld = oldText.replace(/\n/g, "\r\n");
-      effectiveNew = newText.replace(/\n/g, "\r\n");
-      count = original.split(effectiveOld).length - 1;
+    for (let i = 0; i < editList.length; i += 1) {
+      const { oldText, newText } = editList[i];
+      let effectiveOld = oldText;
+      let effectiveNew = newText;
+
+      let count = updated.split(effectiveOld).length - 1;
+      if (count === 0 && updated.includes("\r\n") && !oldText.includes("\r\n")) {
+        effectiveOld = oldText.replace(/\n/g, "\r\n");
+        effectiveNew = newText.replace(/\n/g, "\r\n");
+        count = updated.split(effectiveOld).length - 1;
+      }
+
+      if (count === 0) {
+        throw new Error(
+          `Edit ${i + 1}/${editList.length}: \`oldText\` not found in ${target}. No changes written; read the file first to copy exact lines.`,
+        );
+      }
+      if (count > 1) {
+        throw new Error(
+          `Edit ${i + 1}/${editList.length}: \`oldText\` matched ${count} locations in ${target}. No changes written; include more surrounding context.`,
+        );
+      }
+      updated = updated.replace(effectiveOld, effectiveNew);
     }
 
-    if (count === 0) {
-      throw new Error(`\`oldText\` not found in ${target}. Read the file first to copy exact lines.`);
-    }
-    if (count > 1) {
-      throw new Error(
-        `\`oldText\` matched ${count} locations in ${target}. Include more surrounding context to make it unique.`,
-      );
-    }
-
-    const updated = original.replace(effectiveOld, effectiveNew);
     atomicWriteText(target, updated);
     const diff = computeSimpleUnifiedDiff(original, updated, path.basename(target));
+    const countLabel = editList.length > 1 ? ` (${editList.length} edits)` : "";
     return {
-      content: [{ type: "text", text: `Edited ${target}:\n\`\`\`diff\n${diff}\n\`\`\`` }],
+      content: [{ type: "text", text: `Edited ${target}${countLabel}:\n\`\`\`diff\n${diff}\n\`\`\`` }],
     };
   }
 
-  private async _runPowerShellFile(
-    command: string,
-    cwd: string,
-    env: NodeJS.ProcessEnv,
-    timeoutMs: number,
-  ): Promise<ExecResult> {
+  private _preparePowerShellSpawn(command: string): {
+    exe: string;
+    args: string[];
+    shellLabel: string;
+    cleanup: () => void;
+  } {
     const psExe = findWindowsPowerShell();
     const tmpPs1 = path.join(
       os.tmpdir(),
@@ -1148,31 +1455,27 @@ export class PiToolset {
       "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
       "elseif (-not $?) { exit 1 }",
     ].join("\r\n");
-
     fs.writeFileSync(tmpPs1, wrapped, "utf-8");
-    try {
-      return await spawnShell(
-        psExe,
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPs1],
-        cwd,
-        env,
-        timeoutMs,
-      );
-    } finally {
-      try {
-        if (fs.existsSync(tmpPs1)) fs.unlinkSync(tmpPs1);
-      } catch {
-        // ignore cleanup error
-      }
-    }
+    return {
+      exe: psExe,
+      args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmpPs1],
+      shellLabel: "powershell",
+      cleanup: () => {
+        try {
+          if (fs.existsSync(tmpPs1)) fs.unlinkSync(tmpPs1);
+        } catch {
+          // ignore
+        }
+      },
+    };
   }
 
-  private async _runCmdFile(
-    command: string,
-    cwd: string,
-    env: NodeJS.ProcessEnv,
-    timeoutMs: number,
-  ): Promise<ExecResult> {
+  private _prepareCmdSpawn(command: string): {
+    exe: string;
+    args: string[];
+    shellLabel: string;
+    cleanup: () => void;
+  } {
     const cmdExe = findWindowsCmd();
     const tmpCmd = path.join(
       os.tmpdir(),
@@ -1180,18 +1483,127 @@ export class PiToolset {
     );
     const wrapped = `@echo off\r\nchcp 65001 >nul\r\n${command}\r\n`;
     fs.writeFileSync(tmpCmd, wrapped, "utf-8");
-    try {
-      return await spawnShell(cmdExe, ["/d", "/c", tmpCmd], cwd, env, timeoutMs);
-    } finally {
-      try {
-        if (fs.existsSync(tmpCmd)) fs.unlinkSync(tmpCmd);
-      } catch {
-        // ignore cleanup error
-      }
-    }
+    return {
+      exe: cmdExe,
+      args: ["/d", "/c", tmpCmd],
+      shellLabel: "cmd",
+      cleanup: () => {
+        try {
+          if (fs.existsSync(tmpCmd)) fs.unlinkSync(tmpCmd);
+        } catch {
+          // ignore
+        }
+      },
+    };
+  }
+
+  private _prepareBashSpawn(command: string, bashExe: string): {
+    exe: string;
+    args: string[];
+    shellLabel: string;
+    cleanup: () => void;
+  } {
+    const tmpSh = path.join(
+      os.tmpdir(),
+      `pi_mcp_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.sh`,
+    );
+    const body = command.replace(/\r\n/g, "\n") + "\n";
+    fs.writeFileSync(tmpSh, body, "utf-8");
+    return {
+      exe: bashExe,
+      args: [tmpSh],
+      shellLabel: "bash",
+      cleanup: () => {
+        try {
+          if (fs.existsSync(tmpSh)) fs.unlinkSync(tmpSh);
+        } catch {
+          // ignore
+        }
+      },
+    };
+  }
+
+  private _prepareElevatedPsSpawn(command: string, cwd: string): {
+    exe: string;
+    args: string[];
+    shellLabel: string;
+    cleanup: () => void;
+  } {
+    const psExe = findWindowsPowerShell();
+    const tag = `pi_mcp_elev_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+    const userPs1 = path.join(os.tmpdir(), `${tag}_user.ps1`);
+    const wrapPs1 = path.join(os.tmpdir(), `${tag}_wrap.ps1`);
+    const outerPs1 = path.join(os.tmpdir(), `${tag}_outer.ps1`);
+    const outFile = path.join(os.tmpdir(), `${tag}_out.txt`);
+    const errFile = path.join(os.tmpdir(), `${tag}_err.txt`);
+    const exitFile = path.join(os.tmpdir(), `${tag}_exit.txt`);
+    const sq = (p: string) => p.replace(/'/g, "''");
+
+    const userContent = [
+      "\uFEFF$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      `Set-Location -LiteralPath '${sq(cwd)}'`,
+      command,
+      "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+      "elseif (-not $?) { exit 1 }",
+    ].join("\r\n");
+    fs.writeFileSync(userPs1, userContent, "utf-8");
+
+    const wrapContent = [
+      "\uFEFF$ErrorActionPreference = 'Continue'",
+      `& '${sq(psExe)}' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '${sq(userPs1)}' 1> '${sq(outFile)}' 2> '${sq(errFile)}'`,
+      "$code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }",
+      `Set-Content -LiteralPath '${sq(exitFile)}' -Value $code -Encoding ascii -NoNewline`,
+      "exit $code",
+    ].join("\r\n");
+    fs.writeFileSync(wrapPs1, wrapContent, "utf-8");
+
+    const outerContent = [
+      "\uFEFF$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      "try {",
+      `  $p = Start-Process -FilePath '${sq(psExe)}' -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','${sq(wrapPs1)}') -Verb RunAs -Wait -PassThru -ErrorAction Stop`,
+      `  if (Test-Path -LiteralPath '${sq(outFile)}') {`,
+      `    $o = [System.IO.File]::ReadAllText('${sq(outFile)}', [System.Text.Encoding]::UTF8)`,
+      "    if ($o) { [Console]::Out.Write($o) }",
+      "  }",
+      `  if (Test-Path -LiteralPath '${sq(errFile)}') {`,
+      `    $e = [System.IO.File]::ReadAllText('${sq(errFile)}', [System.Text.Encoding]::UTF8)`,
+      "    if ($e) { [Console]::Error.Write($e) }",
+      "  }",
+      "  $code = 0",
+      `  if (Test-Path -LiteralPath '${sq(exitFile)}') {`,
+      `    $rawCode = (Get-Content -LiteralPath '${sq(exitFile)}' -Raw).Trim()`,
+      "    [void][int]::TryParse($rawCode, [ref]$code)",
+      "  } elseif ($null -ne $p.ExitCode) {",
+      "    $code = [int]$p.ExitCode",
+      "  }",
+      "  exit $code",
+      "} catch {",
+      "  [Console]::Error.WriteLine($_.Exception.Message)",
+      "  exit 1",
+      "}",
+    ].join("\r\n");
+    fs.writeFileSync(outerPs1, outerContent, "utf-8");
+
+    return {
+      exe: psExe,
+      args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", outerPs1],
+      shellLabel: "powershell-elevated",
+      cleanup: () => {
+        for (const f of [userPs1, wrapPs1, outerPs1, outFile, errFile, exitFile]) {
+          try {
+            if (fs.existsSync(f)) fs.unlinkSync(f);
+          } catch {
+            // ignore
+          }
+        }
+      },
+    };
   }
 
   private _detectShellRoute(command: string, requestedShell: string): "powershell" | "cmd" | "bash" {
+    if (requestedShell === "powershell" && hasPosixHeredoc(command) && findWindowsBash()) {
+      return "bash";
+    }
     if (requestedShell === "powershell" || requestedShell === "cmd" || requestedShell === "bash") {
       return requestedShell;
     }
@@ -1199,10 +1611,11 @@ export class PiToolset {
       /\$[A-Za-z_][A-Za-z0-9_]*\s*=|\b(?:Get|Set|New|Remove|Select|Where|ForEach|Write|Invoke|Start|Stop)-[A-Za-z]+\b/i.test(
         command,
       );
-    if (hasPsSyntax) {
+    if (hasPsSyntax && !hasPosixHeredoc(command)) {
       return "powershell";
     }
     const hasPosixSignals =
+      hasPosixHeredoc(command) ||
       /\b(?:ls\s+-|head\s+-|tail\s+-|wc\s+-|grep\s+|awk\s+|sed\s+|cut\s+|xargs\b|export\s+|chmod\s+|chown\s+|cat\s+|find\s+\.\s+-)|2>\/dev\/null|>\s*\/dev\/null|\[\[/.test(
         command,
       );
@@ -1217,6 +1630,52 @@ export class PiToolset {
       return "cmd";
     }
     return "powershell";
+  }
+
+  private async _runPowerShellFile(
+    command: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    timeoutMs: number,
+  ): Promise<ExecResult> {
+    const spec = this._preparePowerShellSpawn(command);
+    try {
+      return await spawnShell(spec.exe, spec.args, cwd, env, timeoutMs);
+    } finally {
+      spec.cleanup();
+    }
+  }
+
+  private async _runCmdFile(
+    command: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    timeoutMs: number,
+  ): Promise<ExecResult> {
+    const spec = this._prepareCmdSpawn(command);
+    try {
+      return await spawnShell(spec.exe, spec.args, cwd, env, timeoutMs);
+    } finally {
+      spec.cleanup();
+    }
+  }
+
+  private async _runBashFile(
+    command: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    timeoutMs: number,
+  ): Promise<ExecResult> {
+    const bashExe = findWindowsBash();
+    if (!bashExe) {
+      return this._runPowerShellFile(command, cwd, env, timeoutMs);
+    }
+    const spec = this._prepareBashSpawn(command, bashExe);
+    try {
+      return await spawnShell(spec.exe, spec.args, cwd, env, timeoutMs);
+    } finally {
+      spec.cleanup();
+    }
   }
 
   private async _executeSingleShellCommand(
@@ -1242,7 +1701,7 @@ export class PiToolset {
       if (primaryRoute === "bash") {
         const bashExe = findWindowsBash();
         if (bashExe) {
-          res = await spawnShell(bashExe, ["-c", command], cwd, env, timeoutMs);
+          res = await this._runBashFile(command, cwd, env, timeoutMs);
         } else {
           usedShell = "powershell";
           res = await this._runPowerShellFile(command, cwd, env, timeoutMs);
@@ -1253,8 +1712,13 @@ export class PiToolset {
         res = await this._runPowerShellFile(command, cwd, env, timeoutMs);
       }
 
-      if (requestedShell === "auto" && !res.timedOut && res.code !== 0) {
+      if (!res.timedOut && res.code !== 0) {
+        const bashExe = findWindowsBash();
+        const psRedirectErr =
+          primaryRoute === "powershell" &&
+          res.stderr.includes("The '<' operator is reserved for future use");
         const needsFallback =
+          requestedShell === "auto" &&
           primaryRoute === "powershell" &&
           (res.stderr.includes("is not a valid statement separator") ||
             res.stderr.includes("ParserError") ||
@@ -1263,14 +1727,18 @@ export class PiToolset {
             res.stderr.includes("CommandNotFoundException") ||
             res.stderr.includes("UnexpectedToken"));
 
-        if (needsFallback) {
-          const bashExe = findWindowsBash();
+        if (psRedirectErr && bashExe) {
+          const remBash = Math.max(1000, timeoutMs - (Date.now() - started));
+          res = await this._runBashFile(command, cwd, env, remBash);
+          usedShell = "bash";
+        } else if (needsFallback) {
           const preferBash =
-            /\b(ls|head|tail|wc|grep|awk|sed|cat|cut|xargs)\b/.test(command) && Boolean(bashExe);
+            (hasPosixHeredoc(command) || /\b(ls|head|tail|wc|grep|awk|sed|cat|cut|xargs)\b/.test(command)) &&
+            Boolean(bashExe);
 
           if (preferBash && bashExe) {
             const remBash = Math.max(1000, timeoutMs - (Date.now() - started));
-            const bRes = await spawnShell(bashExe, ["-c", command], cwd, env, remBash);
+            const bRes = await this._runBashFile(command, cwd, env, remBash);
             if (bRes.code === 0) {
               res = bRes;
               usedShell = "bash";
@@ -1293,7 +1761,7 @@ export class PiToolset {
               usedShell = "cmd";
             } else if (bashExe) {
               const remBash = Math.max(1000, timeoutMs - (Date.now() - started));
-              const bRes = await spawnShell(bashExe, ["-c", command], cwd, env, remBash);
+              const bRes = await this._runBashFile(command, cwd, env, remBash);
               if (bRes.code === 0) {
                 res = bRes;
                 usedShell = "bash";
@@ -1354,16 +1822,52 @@ export class PiToolset {
     };
   }
 
+  private _formatRunningTaskText(task: BackgroundTask, elapsedSec: string, tailBytes: number): string {
+    const outTail = task.stdout ? tailText(task.stdout, Math.min(tailBytes, 4000)) : "(none yet)";
+    const errTail = task.stderr ? tailText(task.stderr, Math.min(tailBytes, 2000)) : "(none)";
+    return [
+      `status=running task_id=${task.id} (elapsed=${elapsedSec}s, shell=${task.shell}) cwd=${task.cwd}`,
+      `Command is still running in the background. Use task(action="wait"|"status"|"kill", id="${task.id}") to monitor or stop it.`,
+      `Partial stdout:\n${outTail}`,
+      `Partial stderr:\n${errTail}`,
+    ].join("\n");
+  }
+
+  private _prepareSingleSpawn(
+    command: string,
+    cwd: string,
+    requestedShell: string,
+    elevated: boolean,
+  ): { exe: string; args: string[]; shellLabel: string; cleanup: () => void } {
+    if (process.platform !== "win32") {
+      return { exe: "/bin/sh", args: ["-c", command], shellLabel: "sh", cleanup: () => undefined };
+    }
+    if (elevated) {
+      return this._prepareElevatedPsSpawn(command, cwd);
+    }
+    const route = this._detectShellRoute(command, requestedShell);
+    if (route === "bash") {
+      const bashExe = findWindowsBash();
+      if (bashExe) return this._prepareBashSpawn(command, bashExe);
+      return this._preparePowerShellSpawn(command);
+    }
+    if (route === "cmd") {
+      return this._prepareCmdSpawn(command);
+    }
+    return this._preparePowerShellSpawn(command);
+  }
+
   private async _toolBash(args: Record<string, unknown>): Promise<ToolResult> {
     const cwd = args.cwd ? this.resolvePath(String(args.cwd)) : this.config.rootDir;
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
       throw new Error(`Working directory not found: ${cwd}`);
     }
     const timeoutSec = Math.min(
-      300,
+      600,
       Math.max(1, Number(args.timeout ?? this.config.defaultBashTimeout) || this.config.defaultBashTimeout),
     );
     const requestedShell = String(args.shell || "auto");
+    const elevated = args.elevated === true;
     const env = process.platform === "win32" ? getWindowsEnv() : { ...process.env };
 
     const batchCommands = Array.isArray(args.commands)
@@ -1398,17 +1902,218 @@ export class PiToolset {
     if (!command.trim()) {
       throw new Error("Either `command` or `commands` is required.");
     }
-    const { res, elapsedSec, usedShell } = await this._executeSingleShellCommand(
+
+    const timeoutMs = timeoutSec * 1000;
+    const background = args.background === true;
+    let waitMs: number;
+    if (typeof args.wait_ms === "number" && Number.isFinite(args.wait_ms)) {
+      waitMs = args.wait_ms <= 0 ? timeoutMs : Math.min(timeoutMs, Math.max(100, args.wait_ms));
+    } else if (background) {
+      waitMs = Math.min(timeoutMs, 500);
+    } else {
+      waitMs = Math.min(timeoutMs, 25_000);
+    }
+
+    const started = Date.now();
+    const spawnSpec = this._prepareSingleSpawn(command, cwd, requestedShell, elevated);
+    const task = this.tasks.start({
       command,
+      shell: spawnSpec.shellLabel,
+      exe: spawnSpec.exe,
+      args: spawnSpec.args,
       cwd,
       env,
-      timeoutSec,
-      requestedShell,
-    );
-    const formatted = this._formatSingleExecOutput(res, elapsedSec, cwd, timeoutSec, usedShell);
+      timeoutMs,
+      onCleanup: spawnSpec.cleanup,
+    });
+
+    const finished = await task.waitForFinish(waitMs);
+    if (!finished) {
+      const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
+      this.recorder?.boundary("shell_exec", {
+        command,
+        shell: task.shell,
+        cwd,
+        status: "running",
+        taskId: task.id,
+        elapsedSec,
+      });
+      return {
+        isError: false,
+        content: [{ type: "text", text: this._formatRunningTaskText(task, elapsedSec, 12_000) }],
+      };
+    }
+
+    if (
+      process.platform === "win32" &&
+      !elevated &&
+      task.status !== "timed_out" &&
+      (task.exitCode ?? 1) !== 0
+    ) {
+      const bashExe = findWindowsBash();
+      const stderr = task.stderr;
+      const psRedirectErr =
+        task.shell === "powershell" && stderr.includes("The '<' operator is reserved for future use");
+      const autoPsErr =
+        requestedShell === "auto" &&
+        task.shell === "powershell" &&
+        (stderr.includes("is not a valid statement separator") ||
+          stderr.includes("ParserError") ||
+          stderr.includes("ParameterBindingException") ||
+          stderr.includes("NamedParameterNotFound") ||
+          stderr.includes("CommandNotFoundException") ||
+          stderr.includes("UnexpectedToken"));
+
+      let fallbackSpec: { exe: string; args: string[]; shellLabel: string; cleanup: () => void } | null = null;
+      if (psRedirectErr && bashExe) {
+        fallbackSpec = this._prepareBashSpawn(command, bashExe);
+      } else if (autoPsErr) {
+        const preferBash =
+          (hasPosixHeredoc(command) ||
+            /\b(ls|head|tail|wc|grep|awk|sed|cat|cut|xargs)\b/.test(command)) &&
+          Boolean(bashExe);
+        if (preferBash && bashExe) {
+          fallbackSpec = this._prepareBashSpawn(command, bashExe);
+        } else {
+          fallbackSpec = this._prepareCmdSpawn(command);
+        }
+      }
+
+      if (fallbackSpec) {
+        const remWait = Math.max(1000, waitMs - (Date.now() - started));
+        const remTimeout = Math.max(1000, timeoutMs - (Date.now() - started));
+        const fbTask = this.tasks.start({
+          command,
+          shell: fallbackSpec.shellLabel,
+          exe: fallbackSpec.exe,
+          args: fallbackSpec.args,
+          cwd,
+          env,
+          timeoutMs: remTimeout,
+          onCleanup: fallbackSpec.cleanup,
+        });
+        const fbDone = await fbTask.waitForFinish(remWait);
+        if (!fbDone) {
+          const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
+          return {
+            isError: false,
+            content: [{ type: "text", text: this._formatRunningTaskText(fbTask, elapsedSec, 12_000) }],
+          };
+        }
+        if (fbTask.exitCode === 0 || psRedirectErr) {
+          const fbRes: ExecResult = {
+            code: fbTask.exitCode ?? 1,
+            stdout: fbTask.stdout,
+            stderr: fbTask.stderr,
+            timedOut: fbTask.status === "timed_out",
+          };
+          const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
+          this.recorder?.boundary("shell_exec", {
+            command,
+            shell: fbTask.shell,
+            cwd,
+            exitCode: fbRes.code,
+            timedOut: fbRes.timedOut,
+            elapsedSec,
+            stdout: fbRes.stdout,
+            stderr: fbRes.stderr,
+          });
+          const formatted = this._formatSingleExecOutput(fbRes, elapsedSec, cwd, timeoutSec, fbTask.shell);
+          return { isError: formatted.isError, content: [{ type: "text", text: formatted.text }] };
+        }
+      }
+    }
+
+    const res: ExecResult = {
+      code: task.exitCode ?? 1,
+      stdout: task.stdout,
+      stderr: task.stderr,
+      timedOut: task.status === "timed_out",
+    };
+    const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
+    this.recorder?.boundary("shell_exec", {
+      command,
+      shell: task.shell,
+      cwd,
+      exitCode: res.code,
+      timedOut: res.timedOut,
+      elapsedSec,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    });
+    const formatted = this._formatSingleExecOutput(res, elapsedSec, cwd, timeoutSec, task.shell);
     return {
       isError: formatted.isError,
       content: [{ type: "text", text: formatted.text }],
+    };
+  }
+
+  private async _toolTask(args: Record<string, unknown>): Promise<ToolResult> {
+    const action = String(args.action ?? "list").toLowerCase();
+    const tailBytes = Math.min(40_000, Math.max(256, Number(args.tail_bytes ?? 12_000) || 12_000));
+
+    if (action === "list") {
+      const items = this.tasks.list();
+      if (items.length === 0) {
+        return { content: [{ type: "text", text: "No background tasks recorded yet." }] };
+      }
+      const lines = items.map((t) => {
+        const elapsed = (((t.endedAt ?? Date.now()) - t.startedAt) / 1000).toFixed(1);
+        const cmdPreview = t.command.replace(/\s+/g, " ").slice(0, 80);
+        return `${t.id} | status=${t.status} | exit=${t.exitCode ?? "-"} | ${elapsed}s | shell=${t.shell} | ${cmdPreview}`;
+      });
+      return { content: [{ type: "text", text: lines.join("\n") }] };
+    }
+
+    const id = String(args.id ?? "").trim();
+    if (!id) throw new Error("`id` is required for `task` status/wait/kill.");
+    const task = this.tasks.get(id);
+    if (!task) throw new Error(`Unknown task ID: ${id}`);
+
+    if (action === "kill") {
+      if (task.status === "running") {
+        task.kill();
+        await task.waitForFinish(1500);
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: `task_id=${task.id} status=${task.status} exit_code=${task.exitCode ?? "null"}`,
+          },
+        ],
+      };
+    }
+
+    if (action === "wait" && task.status === "running") {
+      const waitMs = Math.min(45_000, Math.max(100, Number(args.wait_ms ?? 15_000) || 15_000));
+      await task.waitForFinish(waitMs);
+    }
+
+    const elapsedSec = (((task.endedAt ?? Date.now()) - task.startedAt) / 1000).toFixed(2);
+    if (task.status === "running") {
+      return {
+        isError: false,
+        content: [{ type: "text", text: this._formatRunningTaskText(task, elapsedSec, tailBytes) }],
+      };
+    }
+
+    const execRes: ExecResult = {
+      code: task.exitCode ?? 1,
+      stdout: task.stdout ? tailText(task.stdout, tailBytes) : "",
+      stderr: task.stderr ? tailText(task.stderr, Math.min(tailBytes, 8000)) : "",
+      timedOut: task.status === "timed_out",
+    };
+    const formatted = this._formatSingleExecOutput(
+      execRes,
+      elapsedSec,
+      task.cwd,
+      Math.round(task.timeoutMs / 1000),
+      task.shell,
+    );
+    return {
+      isError: formatted.isError,
+      content: [{ type: "text", text: `task_id=${task.id} status=${task.status}\n${formatted.text}` }],
     };
   }
 
@@ -1483,7 +2188,10 @@ export class PiToolset {
     let savedMsg = "";
     if (args.save_path) {
       const savePath = this.resolvePath(String(args.save_path));
-      fs.mkdirSync(path.dirname(savePath), { recursive: true });
+      const saveDir = path.dirname(savePath);
+      if (saveDir && !fs.existsSync(saveDir)) {
+        fs.mkdirSync(saveDir, { recursive: true });
+      }
       fs.writeFileSync(savePath, resized.data);
       savedMsg = ` (saved to ${savePath})`;
     }

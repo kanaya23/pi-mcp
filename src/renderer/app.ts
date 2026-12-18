@@ -215,7 +215,19 @@ function renderApprovals(approvals: ApprovalRequest[]): void {
       render(await window.piMcp.resolveApproval(req.id, true));
     });
 
-    actions.append(noteInput, denyBtn, approveBtn);
+    if (req.allowScopeDir) {
+      const allowFolderBtn = document.createElement("button");
+      allowFolderBtn.type = "button";
+      allowFolderBtn.className = "tonal-btn";
+      allowFolderBtn.textContent = "Allow folder";
+      allowFolderBtn.title = `Approve and allow ${req.allowScopeDir} for this session`;
+      allowFolderBtn.addEventListener("click", async () => {
+        render(await window.piMcp.resolveApproval(req.id, true, undefined, req.allowScopeDir));
+      });
+      actions.append(noteInput, denyBtn, allowFolderBtn, approveBtn);
+    } else {
+      actions.append(noteInput, denyBtn, approveBtn);
+    }
     card.append(head, pre, track, actions);
     el.approvalSection.appendChild(card);
   }

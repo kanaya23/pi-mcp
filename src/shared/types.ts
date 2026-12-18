@@ -23,6 +23,7 @@ export interface ApprovalRequest {
   reason: string;
   summary: string;
   argsPreview: string;
+  allowScopeDir?: string;
   createdAt: number;
   expiresAt: number;
 }
@@ -30,6 +31,7 @@ export interface ApprovalRequest {
 export interface ApprovalDecision {
   approved: boolean;
   note?: string;
+  allowScopeDir?: string;
   timedOut?: boolean;
 }
 
@@ -88,7 +90,12 @@ export interface PiMcpApi {
   startFunnel(): Promise<MediatorState>;
   stopFunnel(): Promise<MediatorState>;
   newSession(): Promise<MediatorState>;
-  resolveApproval(id: string, approved: boolean, note?: string): Promise<MediatorState>;
+  resolveApproval(
+    id: string,
+    approved: boolean,
+    note?: string,
+    allowScopeDir?: string,
+  ): Promise<MediatorState>;
   readSkillDocument(name: string): Promise<SkillDocument | null>;
   openLogsFolder(): Promise<void>;
   copyText(text: string): Promise<void>;
