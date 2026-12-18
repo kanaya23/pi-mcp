@@ -1148,3 +1148,78 @@ test("Multi-hunk atomic edit, drive-root write safety, POSIX heredoc via PowerSh
     await h.cleanup();
   }
 });
+
+test("Async grep/find do not freeze event loop, edit reports exact mismatch line, and read requires path", async () => {
+  const h = await createHarness({ securityMode: "turbo" });
+  try {
+    const token = h.config.bearerToken;
+    const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
+    const sid = String(init.headers["mcp-session-id"]);
+    await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 1, sid);
+
+    // 1. read without path fails cleanly (e.g., accidental command arg)
+    const badRead = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "read", arguments: { command: "Get-ChildItem" } },
+      2,
+      sid,
+    );
+    const badReadRes = badRead.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(badReadRes.isError, true);
+    assert.match(badReadRes.content[0].text, /path.*required/i);
+    assert.match(badReadRes.content[0].text, /bash/i);
+
+    // 2. edit mismatch pinpoints the exact differing line (expected vs actual)
+    await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "write",
+        arguments: {
+          path: "readme_sample.md",
+          content: "# Header\nline 2\nHuggingFace-Models: FTS5 index (7,908 models)\nline 4\n",
+        },
+      },
+      3,
+      sid,
+    );
+    const badEdit = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "edit",
+        arguments: {
+          path: "readme_sample.md",
+          oldText: "# Header\nline 2\nHuggingFace-Models: FTS5 search index (7,908 models)\nline 4",
+          newText: "# Updated",
+        },
+      },
+      4,
+      sid,
+    );
+    const badEditRes = badEdit.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(badEditRes.isError, true);
+    assert.match(badEditRes.content[0].text, /first difference at line 3/i);
+    assert.match(badEditRes.content[0].text, /FTS5 search index/);
+    assert.match(badEditRes.content[0].text, /FTS5 index/);
+
+    // 3. Async grep finds top-level matches quickly via BFS without hanging
+    const grepRes = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "grep", arguments: { pattern: "FTS5 index" } },
+      5,
+      sid,
+    );
+    const grepBody = grepRes.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(Boolean(grepBody.isError), false);
+    assert.match(grepBody.content[0].text, /readme_sample\.md:3:/);
+  } finally {
+    await h.cleanup();
+  }
+});

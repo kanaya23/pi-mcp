@@ -107,8 +107,8 @@ function findWindowsBash(): string | null {
   return null;
 }
 
-function findExecutableOnPath(name: string): string | null {
-  const pathEnv = process.env.PATH || "";
+function findExecutableOnPath(name: string, envPath?: string): string | null {
+  const pathEnv = envPath ?? process.env.PATH ?? process.env.Path ?? "";
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv.split(path.delimiter)) {
     if (!dir) continue;
@@ -118,6 +118,47 @@ function findExecutableOnPath(name: string): string | null {
     }
   }
   return null;
+}
+
+function diagnoseEditMismatch(fileContent: string, oldText: string): string {
+  const fileLines = fileContent.split(/\r?\n/);
+  const wantLines = oldText.split(/\r?\n/);
+  const firstNonEmptyIdx = wantLines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmptyIdx < 0) return "";
+
+  const anchorNeedle = wantLines[firstNonEmptyIdx];
+  const anchorTrimmed = anchorNeedle.trim();
+
+  let bestAnchor = -1;
+  for (let i = 0; i < fileLines.length; i += 1) {
+    if (fileLines[i] === anchorNeedle) {
+      bestAnchor = i - firstNonEmptyIdx;
+      break;
+    }
+  }
+  if (bestAnchor < 0) {
+    for (let i = 0; i < fileLines.length; i += 1) {
+      if (fileLines[i].trim() === anchorTrimmed) {
+        bestAnchor = i - firstNonEmptyIdx;
+        break;
+      }
+    }
+  }
+  if (bestAnchor < 0) return "";
+
+  const clip = (s: string) => (s.length > 180 ? `${s.slice(0, 177)}...` : s);
+  for (let k = 0; k < wantLines.length; k += 1) {
+    const fileIdx = bestAnchor + k;
+    const actual = fileIdx >= 0 && fileIdx < fileLines.length ? fileLines[fileIdx] : "<EOF>";
+    if (actual !== wantLines[k]) {
+      return (
+        ` Closest match starts at line ${Math.max(1, bestAnchor + 1)}; first difference at line ${fileIdx + 1}:\n` +
+        `  Expected: ${clip(wantLines[k])}\n` +
+        `  Actual:   ${clip(actual)}`
+      );
+    }
+  }
+  return "";
 }
 
 function findWindowsPowerShell(): string {
@@ -1017,9 +1058,9 @@ export class PiToolset {
         case "read":
           return this._toolRead(args);
         case "find":
-          return this._toolFind(args);
+          return await this._toolFind(args);
         case "grep":
-          return this._toolGrep(args);
+          return await this._toolGrep(args);
         case "write":
           this._requireWritable();
           return this._toolWrite(args);
@@ -1102,7 +1143,15 @@ export class PiToolset {
   }
 
   private _toolRead(args: Record<string, unknown>): ToolResult {
-    const target = this.resolvePath(String(args.path ?? ""));
+    const rawPath = args.path;
+    if (typeof rawPath !== "string" || !rawPath.trim()) {
+      const keys = Object.keys(args).filter((k) => k !== "offset" && k !== "limit");
+      const hint = keys.includes("command") ? " Did you mean to call `bash`?" : "";
+      throw new Error(
+        `\`path\` is required for \`read\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
+      );
+    }
+    const target = this.resolvePath(rawPath);
     if (!fs.existsSync(target)) {
       throw new Error(`File not found: ${target}`);
     }
@@ -1202,7 +1251,7 @@ export class PiToolset {
     return { content: [{ type: "text", text: `${body}${footer}` }] };
   }
 
-  private _toolFind(args: Record<string, unknown>): ToolResult {
+  private async _toolFind(args: Record<string, unknown>): Promise<ToolResult> {
     const base = args.path ? this.resolvePath(String(args.path)) : this.config.rootDir;
     if (!fs.existsSync(base)) throw new Error(`Path not found: ${base}`);
     if (!fs.statSync(base).isDirectory()) throw new Error(`Not a directory: ${base}`);
@@ -1213,50 +1262,70 @@ export class PiToolset {
 
     const matches: string[] = [];
     let truncated = false;
+    let budgetHit = false;
+    const deadline = Date.now() + 15_000;
+    const maxEntries = 25_000;
+    let visited = 0;
 
-    const walk = (dir: string) => {
-      if (truncated) return;
+    // Breadth-first async walk: skips symlinks/junctions and yields so Electron UI never freezes
+    const queue: string[] = [base];
+    let qIdx = 0;
+
+    while (qIdx < queue.length && !truncated && !budgetHit) {
+      if (Date.now() > deadline || visited >= maxEntries) {
+        budgetHit = true;
+        break;
+      }
+      const dir = queue[qIdx];
+      qIdx += 1;
+
       let entries: fs.Dirent[] = [];
       try {
-        entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        entries = (await fs.promises.readdir(dir, { withFileTypes: true })).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        );
       } catch {
-        return;
+        continue;
       }
-      const files: string[] = [];
-      const subdirs: string[] = [];
+
       for (const e of entries) {
+        visited += 1;
+        if (visited >= maxEntries) {
+          budgetHit = true;
+          break;
+        }
+        if (e.isSymbolicLink()) continue;
+        const full = path.join(dir, e.name);
         if (e.isDirectory()) {
           if (!DEFAULT_SKIP_DIRS.has(e.name)) {
-            subdirs.push(path.join(dir, e.name));
+            queue.push(full);
           }
         } else if (e.isFile()) {
-          files.push(path.join(dir, e.name));
-        }
-      }
-      for (const f of files) {
-        const rel = path.relative(base, f).replace(/\\/g, "/");
-        const name = path.basename(f);
-        if (regex.test(name) || regex.test(rel)) {
-          matches.push(rel);
-          if (matches.length >= maxResults) {
-            truncated = true;
-            return;
+          const rel = path.relative(base, full).replace(/\\/g, "/");
+          if (regex.test(e.name) || regex.test(rel)) {
+            matches.push(rel);
+            if (matches.length >= maxResults) {
+              truncated = true;
+              break;
+            }
           }
         }
       }
-      for (const d of subdirs) {
-        walk(d);
-        if (truncated) return;
-      }
-    };
 
-    walk(base);
+      if (qIdx % 16 === 0) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
+
     if (matches.length === 0) {
-      return { content: [{ type: "text", text: `No files matching '${pattern}' in ${base}.` }] };
+      const budgetNote = budgetHit ? " (search stopped after 15s / 25,000 entries; narrow `path`)" : "";
+      return { content: [{ type: "text", text: `No files matching '${pattern}' in ${base}.${budgetNote}` }] };
     }
     const note = truncated
       ? `\n\n[Stopped at ${maxResults} matches; narrow \`pattern\` or \`path\` for more.]`
-      : "";
+      : budgetHit
+        ? "\n\n[Stopped after 15s / 25,000 entries; narrow `path` or `pattern` to search deeper.]"
+        : "";
     return {
       content: [
         { type: "text", text: `Matches in ${base} (${matches.length}):\n${matches.join("\n")}${note}` },
@@ -1264,10 +1333,74 @@ export class PiToolset {
     };
   }
 
-  private _toolGrep(args: Record<string, unknown>): ToolResult {
+  private async _tryRipgrep(
+    rawPattern: string,
+    target: string,
+    fileGlob: string,
+    caseSensitive: boolean,
+    maxResults: number,
+  ): Promise<ToolResult | null> {
+    const env = process.platform === "win32" ? getWindowsEnv() : { ...process.env };
+    const rgExe = findExecutableOnPath("rg", env.PATH);
+    if (!rgExe) return null;
+
+    const rgArgs = [
+      "--no-heading",
+      "--line-number",
+      "--color=never",
+      "--max-filesize=1M",
+      ...(caseSensitive ? [] : ["-i"]),
+      ...(fileGlob ? ["--glob", fileGlob] : []),
+      "--",
+      rawPattern,
+      target,
+    ];
+    const res = await spawnShell(rgExe, rgArgs, path.dirname(target), env, 15_000);
+    if (res.timedOut) {
+      return {
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text: `Search timed out after 15s in ${target}. Narrow \`path\` or \`glob\`.\n${res.stdout.slice(0, 4000)}`.trim(),
+          },
+        ],
+      };
+    }
+    if (res.code === 1 && !res.stdout.trim()) {
+      return { content: [{ type: "text", text: `No matches for /${rawPattern}/ in ${target}.` }] };
+    }
+    if (res.code !== 0 && res.code !== 1) {
+      return null;
+    }
+
+    const baseForRel = fs.statSync(target).isFile() ? path.dirname(target) : target;
+    const rawLines = res.stdout.split(/\r?\n/).filter((l) => l.length > 0);
+    let truncated = rawLines.length > maxResults;
+    const hits = rawLines.slice(0, maxResults).map((ln) => {
+      const normalized = ln.startsWith(baseForRel + path.sep)
+        ? ln.slice(baseForRel.length + 1).replace(/\\/g, "/")
+        : ln;
+      return normalized.length > 340 ? `${normalized.slice(0, 337)}...` : normalized;
+    });
+
+    if (hits.length === 0) {
+      return { content: [{ type: "text", text: `No matches for /${rawPattern}/ in ${target}.` }] };
+    }
+    let body = hits.join("\n");
+    if (Buffer.byteLength(body, "utf-8") > this.config.maxOutputBytes) {
+      body = Buffer.from(body, "utf-8").subarray(0, this.config.maxOutputBytes).toString("utf-8");
+      truncated = true;
+    }
+    const note = truncated ? `\n\n[Truncated at ${hits.length} matches.]` : "";
+    return { content: [{ type: "text", text: `${body}${note}` }] };
+  }
+
+  private async _toolGrep(args: Record<string, unknown>): Promise<ToolResult> {
     const rawPattern = String(args.pattern ?? "");
     if (!rawPattern) throw new Error("`pattern` must not be empty.");
-    const flags = args.case_sensitive ? "" : "i";
+    const caseSensitive = Boolean(args.case_sensitive);
+    const flags = caseSensitive ? "" : "i";
     let regex: RegExp;
     try {
       regex = new RegExp(rawPattern, flags);
@@ -1282,41 +1415,24 @@ export class PiToolset {
     const globRx = fileGlob ? globToRegex(fileGlob, process.platform === "win32") : null;
     const maxResults = Math.min(500, Math.max(1, Number(args.max_results ?? 100) || 100));
 
-    const stat = fs.statSync(target);
-    const files: string[] = [];
-    if (stat.isFile()) {
-      files.push(target);
-    } else {
-      const walk = (dir: string) => {
-        let entries: fs.Dirent[] = [];
-        try {
-          entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-        } catch {
-          return;
-        }
-        for (const e of entries) {
-          if (e.isDirectory()) {
-            if (!DEFAULT_SKIP_DIRS.has(e.name)) walk(path.join(dir, e.name));
-          } else if (e.isFile()) {
-            if (!globRx || globRx.test(e.name)) {
-              files.push(path.join(dir, e.name));
-            }
-          }
-        }
-      };
-      walk(target);
-    }
+    const rgResult = await this._tryRipgrep(rawPattern, target, fileGlob, caseSensitive, maxResults);
+    if (rgResult) return rgResult;
 
+    const stat = await fs.promises.stat(target);
     const hits: string[] = [];
     let truncated = false;
+    let budgetHit = false;
     const baseForRel = stat.isFile() ? path.dirname(target) : target;
+    const deadline = Date.now() + 15_000;
+    const maxEntries = 25_000;
+    let visited = 0;
 
-    for (const fpath of files) {
+    const scanFile = async (fpath: string) => {
       try {
-        const fstat = fs.statSync(fpath);
-        if (fstat.size > MAX_GREP_FILE_BYTES) continue;
-        const buf = fs.readFileSync(fpath);
-        if (isBinaryBuffer(buf)) continue;
+        const fstat = await fs.promises.stat(fpath);
+        if (fstat.size > MAX_GREP_FILE_BYTES) return;
+        const buf = await fs.promises.readFile(fpath);
+        if (isBinaryBuffer(buf)) return;
         const rel = path.relative(baseForRel, fpath).replace(/\\/g, "/");
         const lines = buf.toString("utf-8").split(/\r?\n/);
         for (let i = 0; i < lines.length; i += 1) {
@@ -1326,18 +1442,79 @@ export class PiToolset {
             hits.push(`${rel}:${i + 1}: ${clean}`);
             if (hits.length >= maxResults) {
               truncated = true;
-              break;
+              return;
             }
           }
         }
       } catch {
         // skip unreadable files
       }
-      if (truncated) break;
+    };
+
+    if (stat.isFile()) {
+      await scanFile(target);
+    } else {
+      // Incremental BFS async walk: scans top-level files first, skips symlinks/junctions, yields to UI
+      const queue: string[] = [target];
+      let qIdx = 0;
+
+      while (qIdx < queue.length && !truncated && !budgetHit) {
+        if (Date.now() > deadline || visited >= maxEntries) {
+          budgetHit = true;
+          break;
+        }
+        const dir = queue[qIdx];
+        qIdx += 1;
+
+        let entries: fs.Dirent[] = [];
+        try {
+          entries = (await fs.promises.readdir(dir, { withFileTypes: true })).sort((a, b) =>
+            a.name.localeCompare(b.name),
+          );
+        } catch {
+          continue;
+        }
+
+        const dirFiles: string[] = [];
+        for (const e of entries) {
+          visited += 1;
+          if (visited >= maxEntries) {
+            budgetHit = true;
+            break;
+          }
+          if (e.isSymbolicLink()) continue;
+          const full = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            if (!DEFAULT_SKIP_DIRS.has(e.name)) {
+              queue.push(full);
+            }
+          } else if (e.isFile()) {
+            if (!globRx || globRx.test(e.name)) {
+              dirFiles.push(full);
+            }
+          }
+        }
+
+        for (let i = 0; i < dirFiles.length; i += 1) {
+          if (truncated || Date.now() > deadline) {
+            if (Date.now() > deadline) budgetHit = true;
+            break;
+          }
+          await scanFile(dirFiles[i]);
+          if ((i + 1) % 24 === 0) {
+            await new Promise<void>((r) => setImmediate(r));
+          }
+        }
+
+        if (qIdx % 8 === 0) {
+          await new Promise<void>((r) => setImmediate(r));
+        }
+      }
     }
 
     if (hits.length === 0) {
-      return { content: [{ type: "text", text: `No matches for /${rawPattern}/ in ${target}.` }] };
+      const budgetNote = budgetHit ? " (stopped after 15s / 25,000 entries; narrow `path` or `glob`)" : "";
+      return { content: [{ type: "text", text: `No matches for /${rawPattern}/ in ${target}.${budgetNote}` }] };
     }
 
     let body = hits.join("\n");
@@ -1345,12 +1522,24 @@ export class PiToolset {
       body = Buffer.from(body, "utf-8").subarray(0, this.config.maxOutputBytes).toString("utf-8");
       truncated = true;
     }
-    const note = truncated ? `\n\n[Truncated at ${hits.length} matches.]` : "";
+    const note = truncated
+      ? `\n\n[Truncated at ${hits.length} matches.]`
+      : budgetHit
+        ? "\n\n[Stopped after 15s / 25,000 entries; narrow `path` or `glob` for more.]"
+        : "";
     return { content: [{ type: "text", text: `${body}${note}` }] };
   }
 
   private _toolWrite(args: Record<string, unknown>): ToolResult {
-    const target = this.resolvePath(String(args.path ?? ""));
+    const rawPath = args.path;
+    if (typeof rawPath !== "string" || !rawPath.trim()) {
+      const keys = Object.keys(args).filter((k) => k !== "offset" && k !== "limit");
+      const hint = keys.includes("command") ? " Did you mean to call `bash`?" : "";
+      throw new Error(
+        `\`path\` is required for \`read\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
+      );
+    }
+    const target = this.resolvePath(rawPath);
     let content = String(args.content ?? "");
     if (fs.existsSync(target) && fs.statSync(target).isFile()) {
       if (!content.includes("\r\n") && content.includes("\n")) {
@@ -1372,7 +1561,15 @@ export class PiToolset {
   }
 
   private _toolEdit(args: Record<string, unknown>): ToolResult {
-    const target = this.resolvePath(String(args.path ?? ""));
+    const rawPath = args.path;
+    if (typeof rawPath !== "string" || !rawPath.trim()) {
+      const keys = Object.keys(args).filter((k) => k !== "offset" && k !== "limit");
+      const hint = keys.includes("command") ? " Did you mean to call `bash`?" : "";
+      throw new Error(
+        `\`path\` is required for \`read\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
+      );
+    }
+    const target = this.resolvePath(rawPath);
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
       throw new Error(`File not found: ${target}`);
     }
@@ -1418,8 +1615,9 @@ export class PiToolset {
       }
 
       if (count === 0) {
+        const hint = diagnoseEditMismatch(updated, oldText);
         throw new Error(
-          `Edit ${i + 1}/${editList.length}: \`oldText\` not found in ${target}. No changes written; read the file first to copy exact lines.`,
+          `Edit ${i + 1}/${editList.length}: \`oldText\` not found in ${target}.${hint} No changes written; read the file first to copy exact lines.`,
         );
       }
       if (count > 1) {
