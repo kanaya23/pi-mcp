@@ -14,6 +14,7 @@ import {
 import path from "node:path";
 import type {
   ApprovalRequest,
+  InstructionsConfig,
   MediatorState,
   SecurityMode,
   ThemeMode,
@@ -72,6 +73,8 @@ function buildState(): MediatorState {
   return {
     rootDir: config.rootDir,
     recentWorkspaces: config.recentWorkspaces,
+    pinnedWorkspaces: config.pinnedWorkspaces,
+    rememberWorkspaceBoundary: config.rememberWorkspaceBoundary,
     securityMode: config.securityMode,
     unrestricted: config.unrestricted,
     includeGlobalAgentsSkills: config.includeGlobalAgentsSkills,
@@ -85,6 +88,14 @@ function buildState(): MediatorState {
     sessionEstablished: mcpServer.sessionEstablished,
     logsDir: recorder.logsDir,
     skills: skills.listSkills(),
+    mutedSkills: config.mutedSkills,
+    instructions: config.instructions,
+    detectedDirectives: skills.listDetectedDirectives({
+      workspaceRoot: config.rootDir,
+      instructions: config.instructions,
+    }),
+    runningTasks: mcpServer.toolset.listRunningTasks(),
+    sessionAllowedDirs: mcpServer.listAllowedDirs(),
     pendingApprovals: approvals.listPending(),
     activities: mcpServer.listActivities(),
     connection: {
@@ -332,6 +343,24 @@ function registerIpcHandlers(): void {
     return buildState();
   });
 
+  ipcMain.handle("pi:removeRecentWorkspace", (_e, dir: string) => {
+    config.removeRecentWorkspace(dir);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:togglePinWorkspace", (_e, dir: string) => {
+    config.togglePinWorkspace(dir);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setRememberWorkspaceBoundary", (_e, remember: boolean) => {
+    config.setRememberWorkspaceBoundary(Boolean(remember));
+    emitState();
+    return buildState();
+  });
+
   ipcMain.handle("pi:setSecurityMode", (_e, mode: SecurityMode) => {
     config.setSecurityMode(mode);
     emitState();
@@ -386,6 +415,85 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("pi:readSkillDocument", (_e, name: string) => {
     return skills.readSkill(name);
+  });
+
+  ipcMain.handle("pi:toggleMuteSkill", (_e, name: string) => {
+    config.toggleMuteSkill(name);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setCustomHook", (_e, text: string) => {
+    config.setCustomHook(String(text ?? ""));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle(
+    "pi:setDirectiveToggles",
+    (
+      _e,
+      patch: Partial<
+        Pick<
+          InstructionsConfig,
+          "includeGlobalGeminiMd" | "includeWorkspaceAgentsMd" | "includeJournalSummary"
+        >
+      >,
+    ) => {
+      config.setDirectiveToggles(patch || {});
+      emitState();
+      return buildState();
+    },
+  );
+
+  ipcMain.handle("pi:pickInstructionFile", async () => {
+    if (!mainWindow) return buildState();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "Attach Instruction Markdown File",
+      defaultPath: config.rootDir,
+      properties: ["openFile", "multiSelections"],
+      filters: [
+        { name: "Markdown & Text", extensions: ["md", "txt", "markdown"] },
+        { name: "All Files", extensions: ["*"] },
+      ],
+    });
+    if (!res.canceled && res.filePaths.length > 0) {
+      for (const fp of res.filePaths) {
+        config.addInstructionFile(fp);
+      }
+      emitState();
+    }
+    return buildState();
+  });
+
+  ipcMain.handle("pi:removeInstructionFile", (_e, filePath: string) => {
+    config.removeInstructionFile(filePath);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:previewEstablishPayload", () => {
+    return mcpServer.toolset.previewEstablishPayload(mcpServer.workspaceEpoch);
+  });
+
+  ipcMain.handle("pi:killBackgroundTask", (_e, id: string) => {
+    mcpServer.toolset.killTaskById(String(id || ""));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:revokeAllowedDir", (_e, dir: string) => {
+    mcpServer.revokeAllowedDir(String(dir || ""));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:openFolder", async (_e, dirPath: string) => {
+    if (dirPath) await shell.openPath(String(dirPath));
+  });
+
+  ipcMain.handle("pi:openFile", async (_e, filePath: string) => {
+    if (filePath) await shell.openPath(String(filePath));
   });
 
   ipcMain.handle("pi:openLogsFolder", async () => {

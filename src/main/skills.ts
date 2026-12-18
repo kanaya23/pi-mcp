@@ -1,7 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { SecurityMode, SkillDocument, SkillSource, SkillSummary } from "../shared/types";
+import type {
+  InstructionSourceSummary,
+  InstructionsConfig,
+  SecurityMode,
+  SkillDocument,
+  SkillSource,
+  SkillSummary,
+} from "../shared/types";
 
 export interface SkillDiscoveryOptions {
   workspaceRoot: string;
@@ -232,12 +239,98 @@ export class SkillRegistry {
     return out.sort();
   }
 
+  public listDetectedDirectives(opts: {
+    workspaceRoot: string;
+    instructions: InstructionsConfig;
+  }): InstructionSourceSummary[] {
+    const out: InstructionSourceSummary[] = [];
+
+    const globalGemini = path.join(this.geminiHome, "config", "GEMINI.md");
+    if (fs.existsSync(globalGemini)) {
+      try {
+        out.push({
+          id: "global",
+          label: "Global Directives (GEMINI.md)",
+          path: globalGemini,
+          enabled: opts.instructions.includeGlobalGeminiMd,
+          bytes: fs.statSync(globalGemini).size,
+        });
+      } catch {
+        // ignore
+      }
+    }
+
+    for (const ctxName of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
+      const ctxPath = this._findUpwards(opts.workspaceRoot, ctxName, 2);
+      if (ctxPath) {
+        try {
+          out.push({
+            id: "workspace",
+            label: `Workspace Directives (${ctxName})`,
+            path: ctxPath,
+            enabled: opts.instructions.includeWorkspaceAgentsMd,
+            bytes: fs.statSync(ctxPath).size,
+          });
+        } catch {
+          // ignore
+        }
+        break;
+      }
+    }
+
+    const journalPath = this._findUpwards(opts.workspaceRoot, "journal.md", 3);
+    if (journalPath) {
+      try {
+        out.push({
+          id: "journal",
+          label: "Journal Summary (journal.md)",
+          path: journalPath,
+          enabled: opts.instructions.includeJournalSummary,
+          bytes: fs.statSync(journalPath).size,
+        });
+      } catch {
+        // ignore
+      }
+    }
+
+    for (const customPath of opts.instructions.customFiles) {
+      let bytes = 0;
+      try {
+        if (fs.existsSync(customPath)) {
+          bytes = fs.statSync(customPath).size;
+        }
+      } catch {
+        bytes = 0;
+      }
+      out.push({
+        id: "custom",
+        label: path.basename(customPath),
+        path: customPath,
+        enabled: true,
+        bytes,
+      });
+    }
+
+    return out;
+  }
+
   public buildEstablishPayload(opts: {
     workspaceRoot: string;
     securityMode: SecurityMode;
     unrestricted: boolean;
     workspaceEpoch: number;
+    instructions?: InstructionsConfig;
+    mutedSkills?: string[];
   }): string {
+    const instr: InstructionsConfig = opts.instructions ?? {
+      customHook: "",
+      includeGlobalGeminiMd: true,
+      includeWorkspaceAgentsMd: true,
+      includeJournalSummary: true,
+      customFiles: [],
+    };
+    const mutedSet = new Set((opts.mutedSkills ?? []).map((s) => s.toLowerCase()));
+
     const sections: string[] = [];
     const accessLabel = opts.unrestricted
       ? `UNRESTRICTED FULL PC (default cwd: ${opts.workspaceRoot})`
@@ -261,26 +354,18 @@ export class SkillRegistry {
       ].join("\n"),
     );
 
-    const globalGemini = path.join(this.geminiHome, "config", "GEMINI.md");
-    if (fs.existsSync(globalGemini)) {
-      try {
-        const text = fs.readFileSync(globalGemini, "utf-8").trim().slice(0, 6000);
-        if (text) {
-          sections.push(`## Global Antigravity Directives (~/.gemini/config/GEMINI.md)\n${text}`);
-        }
-      } catch {
-        // ignore
-      }
+    const trimmedHook = instr.customHook.trim();
+    if (trimmedHook) {
+      sections.push(`## Custom User Hook Instructions\n${trimmedHook.slice(0, 8000)}`);
     }
 
-    for (const ctxName of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
-      const ctxPath = this._findUpwards(opts.workspaceRoot, ctxName, 2);
-      if (ctxPath) {
+    if (instr.includeGlobalGeminiMd) {
+      const globalGemini = path.join(this.geminiHome, "config", "GEMINI.md");
+      if (fs.existsSync(globalGemini)) {
         try {
-          const text = fs.readFileSync(ctxPath, "utf-8").trim().slice(0, 6000);
+          const text = fs.readFileSync(globalGemini, "utf-8").trim().slice(0, 6000);
           if (text) {
-            sections.push(`## Workspace Directives (${ctxPath})\n${text}`);
-            break;
+            sections.push(`## Global Antigravity Directives (~/.gemini/config/GEMINI.md)\n${text}`);
           }
         } catch {
           // ignore
@@ -288,29 +373,64 @@ export class SkillRegistry {
       }
     }
 
-    const journalPath = this._findUpwards(opts.workspaceRoot, "journal.md", 3);
-    if (journalPath) {
-      try {
-        const raw = fs.readFileSync(journalPath, "utf-8");
-        const summaryMatch = raw.match(/(##\s*(?:4\.\s*)?(?:Rolling\s+)?(?:Ground-Truth\s+)?Summary[\s\S]*)$/i);
-        const excerpt = (summaryMatch ? summaryMatch[1] : raw.slice(-3000)).trim().slice(0, 3000);
-        if (excerpt) {
-          sections.push(`## Workspace Journal Ground Truth (${journalPath})\n${excerpt}`);
+    if (instr.includeWorkspaceAgentsMd) {
+      for (const ctxName of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
+        const ctxPath = this._findUpwards(opts.workspaceRoot, ctxName, 2);
+        if (ctxPath) {
+          try {
+            const text = fs.readFileSync(ctxPath, "utf-8").trim().slice(0, 6000);
+            if (text) {
+              sections.push(`## Workspace Directives (${ctxPath})\n${text}`);
+              break;
+            }
+          } catch {
+            // ignore
+          }
         }
-      } catch {
-        // ignore
       }
     }
 
-    const skillLines = this.orderedSkills.map((s) => {
+    if (instr.includeJournalSummary) {
+      const journalPath = this._findUpwards(opts.workspaceRoot, "journal.md", 3);
+      if (journalPath) {
+        try {
+          const raw = fs.readFileSync(journalPath, "utf-8");
+          const summaryMatch = raw.match(/(##\s*(?:4\.\s*)?(?:Rolling\s+)?(?:Ground-Truth\s+)?Summary[\s\S]*)$/i);
+          const excerpt = (summaryMatch ? summaryMatch[1] : raw.slice(-3000)).trim().slice(0, 3000);
+          if (excerpt) {
+            sections.push(`## Workspace Journal Ground Truth (${journalPath})\n${excerpt}`);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    for (const customPath of instr.customFiles) {
+      if (fs.existsSync(customPath)) {
+        try {
+          const text = fs.readFileSync(customPath, "utf-8").trim().slice(0, 8000);
+          if (text) {
+            sections.push(`## Attached Instruction File (${customPath})\n${text}`);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const activeSkills = this.orderedSkills.filter((s) => !mutedSet.has(s.name.toLowerCase()));
+    const skillLines = activeSkills.map((s) => {
       const shortDesc = s.description.length > 140 ? `${s.description.slice(0, 137)}...` : s.description;
       return `- /${s.name} [${s.source}]: ${shortDesc || "See SKILL.md"}`;
     });
+    const mutedNote =
+      mutedSet.size > 0 ? ` (${this.orderedSkills.length - activeSkills.length} muted)` : "";
     sections.push(
-      `## Registered CLI Skills (${skillLines.length})\n` +
+      `## Registered CLI Skills (${skillLines.length}${mutedNote})\n` +
         (skillLines.length
           ? skillLines.join("\n")
-          : "(No skills discovered in workspace or ~/.gemini/config)"),
+          : "(No active skills discovered in workspace or ~/.gemini/config)"),
     );
 
     return sections.join("\n\n");

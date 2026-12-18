@@ -88,7 +88,7 @@ export class PiMCPServer {
     this.approvals = opts.approvals;
     this.recorder = opts.recorder;
     this.oauth = new OAuthStore(this.config);
-    this.toolset = new PiToolset(this.config, this.skills, this.recorder);
+    this.toolset = new PiToolset(this.config, this.skills, this.recorder, opts.onActivityChange);
     this.onActivityChange = opts.onActivityChange;
 
     this.httpServer = http.createServer((req, res) => {
@@ -157,6 +157,22 @@ export class PiMCPServer {
 
   public listActivities(): ActivityEntry[] {
     return [...this.activities];
+  }
+
+  public listAllowedDirs(): string[] {
+    return Array.from(this.sessionAllowedDirs).sort();
+  }
+
+  public revokeAllowedDir(dir: string): void {
+    const resolved = path.resolve(dir);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    for (const existing of Array.from(this.sessionAllowedDirs)) {
+      const ek = process.platform === "win32" ? existing.toLowerCase() : existing;
+      if (ek === key) {
+        this.sessionAllowedDirs.delete(existing);
+      }
+    }
+    this.onActivityChange?.();
   }
 
   public clearActivities(): void {
@@ -679,15 +695,19 @@ export class PiMCPServer {
 
     if (method === "prompts/list") {
       this.skills.refresh(this.config.rootDir, this.config.includeGlobalAgentsSkills);
+      const mutedSet = new Set(this.config.mutedSkills.map((s) => s.toLowerCase()));
       const prompts = [
         {
           name: "pi-harness",
           description: "Establish session context and load Antigravity directives.",
         },
-        ...this.skills.listSkills().map((s) => ({
-          name: s.name,
-          description: s.description || `Load /${s.name} CLI skill instructions`,
-        })),
+        ...this.skills
+          .listSkills()
+          .filter((s) => !mutedSet.has(s.name.toLowerCase()))
+          .map((s) => ({
+            name: s.name,
+            description: s.description || `Load /${s.name} CLI skill instructions`,
+          })),
       ];
       return {
         response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result: { prompts } },
@@ -862,6 +882,7 @@ export class PiMCPServer {
       }
       if (decision.allowScopeDir) {
         this.sessionAllowedDirs.add(path.resolve(decision.allowScopeDir));
+        this.onActivityChange?.();
       }
     }
 

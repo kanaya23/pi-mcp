@@ -1223,3 +1223,94 @@ test("Async grep/find do not freeze event loop, edit reports exact mismatch line
     await h.cleanup();
   }
 });
+
+test("QOL config & harness: workspace pin/remove, remembered boundary, muted skills, custom hooks/md, revoke grant, read range", async () => {
+  const h = await createHarness({ securityMode: "turbo-guarded" });
+  try {
+    const dirB = path.join(h.tmpDir, "project_b");
+    const customMd = path.join(h.tmpDir, "CUSTOM_HOOK.md");
+    fs.mkdirSync(dirB, { recursive: true });
+    fs.writeFileSync(customMd, "# Custom Persona\nAlways output JSON tables.\n", "utf-8");
+
+    // 1. Workspace boundary memory, pin, and menu removal (does not delete folder on disk)
+    h.config.setRememberWorkspaceBoundary(true);
+    h.config.setUnrestricted(false); // rootDir remembered as Jailed
+    h.config.setRootDir(dirB);
+    h.config.setUnrestricted(true); // dirB remembered as Full PC
+    h.config.togglePinWorkspace(dirB);
+    assert.equal(h.config.pinnedWorkspaces.includes(dirB), true);
+
+    h.config.setRootDir(h.rootDir);
+    assert.equal(h.config.unrestricted, false, "Expected rootDir to restore Jailed boundary");
+    h.config.setRootDir(dirB);
+    assert.equal(h.config.unrestricted, true, "Expected dirB to restore Full PC boundary");
+    h.config.setRootDir(h.rootDir);
+
+    h.config.removeRecentWorkspace(dirB);
+    assert.equal(h.config.recentWorkspaces.includes(dirB), false);
+    assert.equal(fs.existsSync(dirB), true, "Removing from menu must never delete folder on disk");
+
+    // 2. Custom hook, directive toggles, attached .md, and muted skills affect establish() & prompts/list
+    h.config.setCustomHook("Always use PowerShell 5.1 syntax.");
+    h.config.setDirectiveToggles({ includeJournalSummary: false });
+    h.config.addInstructionFile(customMd);
+    h.config.toggleMuteSkill("plugin-tool");
+
+    const token = h.config.bearerToken;
+    const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
+    const sid = String(init.headers["mcp-session-id"]);
+
+    const est = await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 2, sid);
+    const estText = (est.json.result as { content: Array<{ text: string }> }).content[0].text;
+    assert.match(estText, /Always use PowerShell 5\.1 syntax/);
+    assert.match(estText, /Always output JSON tables/);
+    assert.doesNotMatch(estText, /Active target ready/); // journal summary toggled off
+    assert.doesNotMatch(estText, /\/plugin-tool/); // muted skill omitted
+    assert.match(estText, /\/web-xray/);
+
+    const plist = await rpc(h.port, token, "prompts/list", {}, 3, sid);
+    const pNames = (plist.json.result as { prompts: Array<{ name: string }> }).prompts.map((p) => p.name);
+    assert.equal(pNames.includes("plugin-tool"), false);
+    assert.equal(pNames.includes("web-xray"), true);
+
+    // 3. read supports start_line / end_line aliases and accurate truncation footer
+    const bigLines = Array.from({ length: 30 }, (_, idx) => `row_${idx + 1}_payload`).join("\n");
+    fs.writeFileSync(path.join(h.rootDir, "lines.txt"), bigLines, "utf-8");
+    const rRange = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "read", arguments: { path: "lines.txt", start_line: 5, end_line: 8 } },
+      4,
+      sid,
+    );
+    const rText = (rRange.json.result as { content: Array<{ text: string }> }).content[0].text;
+    assert.match(rText, /5: row_5_payload/);
+    assert.match(rText, /8: row_8_payload/);
+    assert.doesNotMatch(rText, /9: row_9_payload/);
+    assert.match(rText, /Showing lines 5-8 of 30\. Use offset=9/);
+
+    // 4. Revoking a session-allowed folder immediately re-engages turbo-guarded approval
+    h.config.setUnrestricted(true);
+    const extFile = path.join(dirB, "ext.txt");
+    const wp = rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "write", arguments: { path: extFile, content: "ok" } },
+      5,
+      sid,
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const pend = h.approvals.listPending();
+    assert.equal(pend.length, 1);
+    h.approvals.resolveApproval(pend[0].id, true, undefined, pend[0].allowScopeDir);
+    await wp;
+    assert.equal(h.server.listAllowedDirs().length, 1);
+
+    h.server.revokeAllowedDir(dirB);
+    assert.equal(h.server.listAllowedDirs().length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});

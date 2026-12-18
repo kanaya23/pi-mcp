@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { SecurityMode, ThemeMode } from "../shared/types";
+import type { InstructionsConfig, SecurityMode, ThemeMode } from "../shared/types";
 
 export interface MediatorConfigOptions {
   host?: string;
@@ -29,11 +29,21 @@ interface StoredCredentials {
 interface StoredPrefs {
   rootDir?: string;
   recentWorkspaces?: string[];
+  pinnedWorkspaces?: string[];
+  rememberWorkspaceBoundary?: boolean;
+  workspaceBoundaries?: Record<string, boolean>;
+  mutedSkills?: string[];
+  instructions?: Partial<InstructionsConfig>;
   securityMode?: SecurityMode;
   unrestricted?: boolean;
   includeGlobalAgentsSkills?: boolean;
   autoStartFunnel?: boolean;
   theme?: ThemeMode;
+}
+
+function normPathKey(p: string): string {
+  const abs = path.resolve(p);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
 }
 
 function tokenHex(bytes: number): string {
@@ -65,9 +75,20 @@ export class Config {
   public autoStartFunnel: boolean;
   public theme: ThemeMode;
   public recentWorkspaces: string[] = [];
+  public pinnedWorkspaces: string[] = [];
+  public rememberWorkspaceBoundary = true;
+  public workspaceBoundaries: Record<string, boolean> = {};
+  public mutedSkills: string[] = [];
+  public instructions: InstructionsConfig = {
+    customHook: "",
+    includeGlobalGeminiMd: true,
+    includeWorkspaceAgentsMd: true,
+    includeJournalSummary: true,
+    customFiles: [],
+  };
 
   public maxOutputBytes = 40_000;
-  public maxReadLines = 1000;
+  public maxReadLines = 800;
   public defaultBashTimeout = 60;
   public maxImageDim = 1280;
   public jpegQuality = 82;
@@ -101,9 +122,30 @@ export class Config {
       opts.includeGlobalAgentsSkills ?? prefs.includeGlobalAgentsSkills ?? false;
     this.autoStartFunnel = opts.autoStartFunnel ?? prefs.autoStartFunnel ?? true;
     this.theme = opts.theme ?? prefs.theme ?? "system";
+    this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
+    this.workspaceBoundaries =
+      prefs.workspaceBoundaries && typeof prefs.workspaceBoundaries === "object"
+        ? { ...prefs.workspaceBoundaries }
+        : {};
+    this.mutedSkills = Array.isArray(prefs.mutedSkills)
+      ? Array.from(new Set(prefs.mutedSkills.map((s) => String(s).trim().toLowerCase()).filter(Boolean)))
+      : [];
 
+    const savedInstr = prefs.instructions && typeof prefs.instructions === "object" ? prefs.instructions : {};
+    this.instructions = {
+      customHook: typeof savedInstr.customHook === "string" ? savedInstr.customHook : "",
+      includeGlobalGeminiMd: savedInstr.includeGlobalGeminiMd ?? true,
+      includeWorkspaceAgentsMd: savedInstr.includeWorkspaceAgentsMd ?? true,
+      includeJournalSummary: savedInstr.includeJournalSummary ?? true,
+      customFiles: Array.isArray(savedInstr.customFiles)
+        ? Array.from(new Set(savedInstr.customFiles.map((f) => path.resolve(String(f)))))
+        : [],
+    };
+
+    const existingPinned = Array.isArray(prefs.pinnedWorkspaces) ? prefs.pinnedWorkspaces : [];
+    this.pinnedWorkspaces = this._dedupeRecent(existingPinned, 12);
     const existingRecent = Array.isArray(prefs.recentWorkspaces) ? prefs.recentWorkspaces : [];
-    this.recentWorkspaces = this._dedupeRecent([this.rootDir, ...existingRecent]);
+    this.recentWorkspaces = this._orderWorkspaces([this.rootDir, ...this.pinnedWorkspaces, ...existingRecent]);
 
     this._loadOrInitCredentials();
     if (this._persistPrefs) {
@@ -136,25 +178,37 @@ export class Config {
     return fs.existsSync(home) ? home : process.cwd();
   }
 
-  private _dedupeRecent(items: string[]): string[] {
+  private _dedupeRecent(items: string[], maxCount = 12): string[] {
     const out: string[] = [];
     const seen = new Set<string>();
     for (const item of items) {
       if (!item) continue;
       try {
         const resolved = path.resolve(item);
-        const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+        const key = normPathKey(resolved);
         if (seen.has(key)) continue;
         if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
           seen.add(key);
           out.push(resolved);
-          if (out.length >= 8) break;
+          if (out.length >= maxCount) break;
         }
       } catch {
         // ignore missing folders
       }
     }
     return out;
+  }
+
+  private _orderWorkspaces(items: string[]): string[] {
+    const deduped = this._dedupeRecent(items, 12);
+    const pinnedSet = new Set(this.pinnedWorkspaces.map((p) => normPathKey(p)));
+    const pinned: string[] = [];
+    const regular: string[] = [];
+    for (const d of deduped) {
+      if (pinnedSet.has(normPathKey(d))) pinned.push(d);
+      else regular.push(d);
+    }
+    return [...pinned, ...regular];
   }
 
   private _loadPrefs(): StoredPrefs {
@@ -172,6 +226,11 @@ export class Config {
     const payload: StoredPrefs = {
       rootDir: this.rootDir,
       recentWorkspaces: this.recentWorkspaces,
+      pinnedWorkspaces: this.pinnedWorkspaces,
+      rememberWorkspaceBoundary: this.rememberWorkspaceBoundary,
+      workspaceBoundaries: this.workspaceBoundaries,
+      mutedSkills: this.mutedSkills,
+      instructions: this.instructions,
       securityMode: this.securityMode,
       unrestricted: this.unrestricted,
       includeGlobalAgentsSkills: this.includeGlobalAgentsSkills,
@@ -231,9 +290,42 @@ export class Config {
       throw new Error(`Folder does not exist: ${resolved}`);
     }
     this.rootDir = resolved;
-    this.recentWorkspaces = this._dedupeRecent([resolved, ...this.recentWorkspaces]);
+    const key = normPathKey(resolved);
+    if (this.rememberWorkspaceBoundary && typeof this.workspaceBoundaries[key] === "boolean") {
+      this.unrestricted = this.workspaceBoundaries[key];
+    }
+    this.recentWorkspaces = this._orderWorkspaces([resolved, ...this.recentWorkspaces]);
     this._savePrefs();
     return resolved;
+  }
+
+  public removeRecentWorkspace(dir: string): void {
+    const targetKey = normPathKey(dir);
+    if (targetKey === normPathKey(this.rootDir)) return;
+    this.recentWorkspaces = this.recentWorkspaces.filter((d) => normPathKey(d) !== targetKey);
+    this.pinnedWorkspaces = this.pinnedWorkspaces.filter((d) => normPathKey(d) !== targetKey);
+    this._savePrefs();
+  }
+
+  public togglePinWorkspace(dir: string): void {
+    const resolved = path.resolve(dir);
+    const targetKey = normPathKey(resolved);
+    const exists = this.pinnedWorkspaces.some((d) => normPathKey(d) === targetKey);
+    if (exists) {
+      this.pinnedWorkspaces = this.pinnedWorkspaces.filter((d) => normPathKey(d) !== targetKey);
+    } else {
+      this.pinnedWorkspaces = this._dedupeRecent([resolved, ...this.pinnedWorkspaces], 12);
+    }
+    this.recentWorkspaces = this._orderWorkspaces([this.rootDir, ...this.pinnedWorkspaces, ...this.recentWorkspaces]);
+    this._savePrefs();
+  }
+
+  public setRememberWorkspaceBoundary(remember: boolean): void {
+    this.rememberWorkspaceBoundary = remember;
+    if (remember) {
+      this.workspaceBoundaries[normPathKey(this.rootDir)] = this.unrestricted;
+    }
+    this._savePrefs();
   }
 
   public setSecurityMode(mode: SecurityMode): void {
@@ -243,6 +335,69 @@ export class Config {
 
   public setUnrestricted(unrestricted: boolean): void {
     this.unrestricted = unrestricted;
+    if (this.rememberWorkspaceBoundary) {
+      this.workspaceBoundaries[normPathKey(this.rootDir)] = unrestricted;
+    }
+    this._savePrefs();
+  }
+
+  public toggleMuteSkill(name: string): void {
+    const key = name.trim().replace(/^\/+/, "").toLowerCase();
+    if (!key) return;
+    if (this.mutedSkills.includes(key)) {
+      this.mutedSkills = this.mutedSkills.filter((s) => s !== key);
+    } else {
+      this.mutedSkills = [...this.mutedSkills, key].sort();
+    }
+    this._savePrefs();
+  }
+
+  public setCustomHook(text: string): void {
+    this.instructions = { ...this.instructions, customHook: text };
+    this._savePrefs();
+  }
+
+  public setDirectiveToggles(
+    patch: Partial<
+      Pick<
+        InstructionsConfig,
+        "includeGlobalGeminiMd" | "includeWorkspaceAgentsMd" | "includeJournalSummary"
+      >
+    >,
+  ): void {
+    this.instructions = {
+      ...this.instructions,
+      ...(typeof patch.includeGlobalGeminiMd === "boolean"
+        ? { includeGlobalGeminiMd: patch.includeGlobalGeminiMd }
+        : {}),
+      ...(typeof patch.includeWorkspaceAgentsMd === "boolean"
+        ? { includeWorkspaceAgentsMd: patch.includeWorkspaceAgentsMd }
+        : {}),
+      ...(typeof patch.includeJournalSummary === "boolean"
+        ? { includeJournalSummary: patch.includeJournalSummary }
+        : {}),
+    };
+    this._savePrefs();
+  }
+
+  public addInstructionFile(filePath: string): void {
+    const resolved = path.resolve(filePath);
+    const key = normPathKey(resolved);
+    if (!this.instructions.customFiles.some((f) => normPathKey(f) === key)) {
+      this.instructions = {
+        ...this.instructions,
+        customFiles: [...this.instructions.customFiles, resolved],
+      };
+      this._savePrefs();
+    }
+  }
+
+  public removeInstructionFile(filePath: string): void {
+    const key = normPathKey(filePath);
+    this.instructions = {
+      ...this.instructions,
+      customFiles: this.instructions.customFiles.filter((f) => normPathKey(f) !== key),
+    };
     this._savePrefs();
   }
 

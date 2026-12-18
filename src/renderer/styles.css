@@ -236,12 +236,29 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   z-index: 40;
 }
 
+.popover-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 10px;
+  padding-right: 4px;
+}
+
+.popover-row:hover {
+  background: var(--md-surface);
+}
+
+.popover-row.is-active {
+  background: var(--md-surface);
+}
+
 .popover-item {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   text-align: left;
   border: none;
   background: transparent;
-  padding: 9px 12px;
+  padding: 8px 10px;
   border-radius: 10px;
   cursor: pointer;
   display: flex;
@@ -249,8 +266,38 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   gap: 2px;
 }
 
-.popover-item:hover {
-  background: var(--md-surface);
+.popover-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.mini-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 9999px;
+  border: none;
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.mini-icon-btn:hover {
+  background: var(--md-surface-high);
+  color: var(--md-on-surface);
+}
+
+.mini-icon-btn.is-pinned {
+  color: var(--md-primary);
+}
+
+.mini-icon-btn.danger:hover {
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
 }
 
 .popover-item-title {
@@ -612,27 +659,282 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 
 .skill-row {
   width: 100%;
-  text-align: left;
-  border: none;
   background: var(--md-surface);
   border-radius: 12px;
   padding: 10px 14px;
-  cursor: pointer;
   display: flex;
-  flex-direction: column;
-  gap: 3px;
-  transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1);
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1), opacity 150ms ease;
+}
+
+.skill-row.is-muted {
+  opacity: 0.56;
 }
 
 .skill-row:hover {
   background: var(--md-surface-high);
 }
 
+.skill-main {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 .skill-row-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.skill-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.compact-pill-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-on-surface-variant);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.compact-pill-btn:hover {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border-color: transparent;
+}
+
+.compact-pill-btn.is-active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border-color: transparent;
+}
+
+.filter-chip {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--md-outline-variant);
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.filter-chip[aria-pressed="true"] {
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+  border-color: transparent;
+}
+
+.status-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.task-pill-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  font-size: 12.5px;
+}
+
+.task-pill-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.task-pill-cmd {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+}
+
+.grants-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.grant-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: var(--md-warn-container);
+  color: var(--md-on-warn-container);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.grant-chip button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.activity-detail-head {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+
+.instructions-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.instr-block {
+  background: var(--md-surface);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.instr-block-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.instr-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.instr-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--md-on-surface-variant);
+}
+
+.instr-meta {
+  font-size: 12px;
+  color: var(--md-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-chip {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 9999px;
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.preset-chip:hover {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border-color: transparent;
+}
+
+.hook-textarea {
+  width: 100%;
+  min-height: 112px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-bg);
+  color: var(--md-on-surface);
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.directive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--md-surface-low);
+}
+
+.directive-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.directive-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.directive-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.directive-path {
+  font-size: 11.5px;
+  color: var(--md-on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialog-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .skill-cmd {

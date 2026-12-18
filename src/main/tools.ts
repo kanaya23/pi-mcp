@@ -6,6 +6,7 @@ import path from "node:path";
 import { Config } from "./config";
 import { FlightRecorder } from "./flight_recorder";
 import { SkillRegistry } from "./skills";
+import type { RunningTaskSummary } from "../shared/types";
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
   ".png": "image/png",
@@ -260,6 +261,11 @@ function hasPosixHeredoc(command: string): boolean {
 
 class BackgroundTaskManager {
   private readonly tasks = new Map<string, BackgroundTask>();
+  private readonly onChange?: () => void;
+
+  constructor(onChange?: () => void) {
+    this.onChange = onChange;
+  }
 
   public start(opts: {
     command: string;
@@ -311,6 +317,7 @@ class BackgroundTaskManager {
       kill: () => {
         if (task.status !== "running") return;
         task.status = "killed";
+        this.onChange?.();
         if (child.pid) {
           killProcessTree(child.pid);
         } else {
@@ -374,6 +381,7 @@ class BackgroundTaskManager {
       task.endedAt = Date.now();
       runCleanup();
       notifyWaiters();
+      this.onChange?.();
     });
 
     child.on("close", (code) => {
@@ -385,10 +393,12 @@ class BackgroundTaskManager {
       task.endedAt = Date.now();
       runCleanup();
       notifyWaiters();
+      this.onChange?.();
     });
 
     this.tasks.set(id, task);
     this._prune();
+    this.onChange?.();
     return task;
   }
 
@@ -605,12 +615,50 @@ export class PiToolset {
   public readonly config: Config;
   public readonly skills: SkillRegistry;
   public readonly recorder?: FlightRecorder;
-  public readonly tasks = new BackgroundTaskManager();
+  public readonly tasks: BackgroundTaskManager;
 
-  constructor(config: Config, skills: SkillRegistry, recorder?: FlightRecorder) {
+  constructor(
+    config: Config,
+    skills: SkillRegistry,
+    recorder?: FlightRecorder,
+    onTasksChange?: () => void,
+  ) {
     this.config = config;
     this.skills = skills;
     this.recorder = recorder;
+    this.tasks = new BackgroundTaskManager(onTasksChange);
+  }
+
+  public listRunningTasks(): RunningTaskSummary[] {
+    return this.tasks
+      .list()
+      .filter((t) => t.status === "running")
+      .map((t) => ({
+        id: t.id,
+        command: t.command.replace(/\s+/g, " ").slice(0, 120),
+        shell: t.shell,
+        cwd: t.cwd,
+        startedAt: t.startedAt,
+      }));
+  }
+
+  public killTaskById(id: string): boolean {
+    const task = this.tasks.get(id);
+    if (!task || task.status !== "running") return false;
+    task.kill();
+    return true;
+  }
+
+  public previewEstablishPayload(workspaceEpoch: number): string {
+    this.skills.refresh(this.config.rootDir, this.config.includeGlobalAgentsSkills);
+    return this.skills.buildEstablishPayload({
+      workspaceRoot: this.config.rootDir,
+      securityMode: this.config.securityMode,
+      unrestricted: this.config.unrestricted,
+      workspaceEpoch,
+      instructions: this.config.instructions,
+      mutedSkills: this.config.mutedSkills,
+    });
   }
 
   public killAllTasks(): void {
@@ -700,6 +748,16 @@ export class PiToolset {
             limit: {
               type: "integer",
               description: `Maximum lines to read (default: ${this.config.maxReadLines}).`,
+              minimum: 1,
+            },
+            start_line: {
+              type: "integer",
+              description: "Optional alias for `offset` (1-based start line).",
+              minimum: 1,
+            },
+            end_line: {
+              type: "integer",
+              description: "Optional inclusive 1-based end line (overrides `limit` when set).",
               minimum: 1,
             },
           },
@@ -1096,13 +1154,7 @@ export class PiToolset {
   }
 
   private _toolEstablish(ctx: ToolContext): ToolResult {
-    this.skills.refresh(this.config.rootDir, this.config.includeGlobalAgentsSkills);
-    const payload = this.skills.buildEstablishPayload({
-      workspaceRoot: this.config.rootDir,
-      securityMode: this.config.securityMode,
-      unrestricted: this.config.unrestricted,
-      workspaceEpoch: ctx.workspaceEpoch,
-    });
+    const payload = this.previewEstablishPayload(ctx.workspaceEpoch);
     return { content: [{ type: "text", text: payload }] };
   }
 
@@ -1223,8 +1275,13 @@ export class PiToolset {
       };
     }
 
-    const offset = Math.max(1, Number(args.offset ?? 1) || 1);
-    const limit = Math.max(1, Number(args.limit ?? this.config.maxReadLines) || this.config.maxReadLines);
+    const rawOffset = args.offset ?? args.start_line ?? 1;
+    const offset = Math.max(1, Number(rawOffset) || 1);
+    let limit = Math.max(1, Number(args.limit ?? this.config.maxReadLines) || this.config.maxReadLines);
+    if (args.end_line !== undefined) {
+      const endLine = Math.max(offset, Number(args.end_line) || offset);
+      limit = Math.min(limit, endLine - offset + 1);
+    }
     const text = fs.readFileSync(target, "utf-8");
     const lines = text.split(/\r?\n/);
     if (lines.length > 0 && lines[lines.length - 1] === "" && text.endsWith("\n")) {
@@ -1234,19 +1291,37 @@ export class PiToolset {
     const startIdx = offset - 1;
     const endIdx = Math.min(total, startIdx + limit);
     const selected = lines.slice(startIdx, endIdx);
-    let body = selected.map((line, i) => `${startIdx + i + 1}: ${line}`).join("\n");
 
+    const outLines: string[] = [];
+    let byteCount = 0;
     let truncated = false;
-    if (Buffer.byteLength(body, "utf-8") > this.config.maxOutputBytes) {
-      body = Buffer.from(body, "utf-8")
-        .subarray(0, this.config.maxOutputBytes)
-        .toString("utf-8");
-      truncated = true;
+    let actualEndLine = startIdx;
+
+    for (let i = 0; i < selected.length; i += 1) {
+      const formatted = `${startIdx + i + 1}: ${selected[i]}`;
+      const lineBytes = Buffer.byteLength(formatted, "utf-8") + (outLines.length > 0 ? 1 : 0);
+      if (outLines.length > 0 && byteCount + lineBytes > this.config.maxOutputBytes) {
+        truncated = true;
+        break;
+      }
+      if (outLines.length === 0 && lineBytes > this.config.maxOutputBytes) {
+        outLines.push(
+          Buffer.from(formatted, "utf-8").subarray(0, this.config.maxOutputBytes).toString("utf-8"),
+        );
+        actualEndLine = startIdx + i + 1;
+        truncated = true;
+        break;
+      }
+      outLines.push(formatted);
+      byteCount += lineBytes;
+      actualEndLine = startIdx + i + 1;
     }
 
+    const body = outLines.join("\n");
+    const shownEnd = Math.max(offset, actualEndLine);
     const footer =
-      endIdx < total || truncated
-        ? `\n\n[Showing lines ${offset}-${endIdx} of ${total}. Use offset=${endIdx + 1} to continue reading.]`
+      shownEnd < total || truncated
+        ? `\n\n[Showing lines ${offset}-${shownEnd} of ${total}. Use offset=${shownEnd + 1} to continue reading.]`
         : "";
     return { content: [{ type: "text", text: `${body}${footer}` }] };
   }

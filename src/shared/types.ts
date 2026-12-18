@@ -57,9 +57,35 @@ export interface ConnectionInfo {
   bearerToken: string;
 }
 
+export interface InstructionSourceSummary {
+  id: "global" | "workspace" | "journal" | "custom";
+  label: string;
+  path: string;
+  enabled: boolean;
+  bytes: number;
+}
+
+export interface InstructionsConfig {
+  customHook: string;
+  includeGlobalGeminiMd: boolean;
+  includeWorkspaceAgentsMd: boolean;
+  includeJournalSummary: boolean;
+  customFiles: string[];
+}
+
+export interface RunningTaskSummary {
+  id: string;
+  command: string;
+  shell: string;
+  cwd: string;
+  startedAt: number;
+}
+
 export interface MediatorState {
   rootDir: string;
   recentWorkspaces: string[];
+  pinnedWorkspaces: string[];
+  rememberWorkspaceBoundary: boolean;
   securityMode: SecurityMode;
   unrestricted: boolean;
   includeGlobalAgentsSkills: boolean;
@@ -73,6 +99,11 @@ export interface MediatorState {
   sessionEstablished: boolean;
   logsDir: string;
   skills: SkillSummary[];
+  mutedSkills: string[];
+  instructions: InstructionsConfig;
+  detectedDirectives: InstructionSourceSummary[];
+  runningTasks: RunningTaskSummary[];
+  sessionAllowedDirs: string[];
   pendingApprovals: ApprovalRequest[];
   activities: ActivityEntry[];
   connection: ConnectionInfo;
@@ -82,6 +113,9 @@ export interface PiMcpApi {
   getState(): Promise<MediatorState>;
   pickWorkspace(): Promise<MediatorState>;
   setWorkspace(dir: string): Promise<MediatorState>;
+  removeRecentWorkspace(dir: string): Promise<MediatorState>;
+  togglePinWorkspace(dir: string): Promise<MediatorState>;
+  setRememberWorkspaceBoundary(remember: boolean): Promise<MediatorState>;
   setSecurityMode(mode: SecurityMode): Promise<MediatorState>;
   setUnrestricted(unrestricted: boolean): Promise<MediatorState>;
   setIncludeGlobalAgentsSkills(include: boolean): Promise<MediatorState>;
@@ -97,6 +131,23 @@ export interface PiMcpApi {
     allowScopeDir?: string,
   ): Promise<MediatorState>;
   readSkillDocument(name: string): Promise<SkillDocument | null>;
+  toggleMuteSkill(name: string): Promise<MediatorState>;
+  setCustomHook(text: string): Promise<MediatorState>;
+  setDirectiveToggles(
+    patch: Partial<
+      Pick<
+        InstructionsConfig,
+        "includeGlobalGeminiMd" | "includeWorkspaceAgentsMd" | "includeJournalSummary"
+      >
+    >,
+  ): Promise<MediatorState>;
+  pickInstructionFile(): Promise<MediatorState>;
+  removeInstructionFile(filePath: string): Promise<MediatorState>;
+  previewEstablishPayload(): Promise<string>;
+  killBackgroundTask(id: string): Promise<MediatorState>;
+  revokeAllowedDir(dir: string): Promise<MediatorState>;
+  openFolder(dirPath: string): Promise<void>;
+  openFile(filePath: string): Promise<void>;
   openLogsFolder(): Promise<void>;
   copyText(text: string): Promise<void>;
   quitApp(): Promise<void>;
