@@ -351,6 +351,7 @@ export class SkillRegistry {
         "3. Use `read`, `find`, and `grep` for inspecting workspace files; prefer `read` + `edit` (including multi-hunk `edits: [...]`) over rewriting whole files with `write`.",
         "4. Under `turbo-guarded` or `request-review`, mutating or destructive actions may pause for user approval in the Pi-MCP Mediator window. If denied, respect the denial and note any feedback.",
         "5. Avoid slow sequential loops: use `parallel` to run independent `read`, `find`, `grep`, `skill`, or `bash` calls concurrently, or pass `commands: [...]` to `bash`. Single long `bash` commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task(action='wait'|'status'|'kill')`; pass `elevated: true` on `bash` when UAC Admin rights are needed.",
+        "6. On Windows PowerShell 5.1, pipe single-quoted here-strings (`@' ... '@ | python -`) instead of multi-line `python -c \"...\"` quoting, and use `;` (not `&&`) when explicitly passing `shell=\"powershell\"`.",
       ].join("\n"),
     );
 

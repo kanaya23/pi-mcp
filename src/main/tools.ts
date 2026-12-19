@@ -184,12 +184,23 @@ function findWindowsCmd(): string {
 export function getWindowsEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   let rawPath = "";
+  let hasPythonUtf8 = false;
+  let hasPythonIoEncoding = false;
   for (const [k, v] of Object.entries(baseEnv)) {
-    if (k.toLowerCase() === "path") {
+    const lk = k.toLowerCase();
+    if (lk === "path") {
       if (v) rawPath = rawPath ? `${rawPath};${v}` : v;
     } else {
       env[k] = v;
+      if (lk === "pythonutf8" && v) hasPythonUtf8 = true;
+      if (lk === "pythonioencoding" && v) hasPythonIoEncoding = true;
     }
+  }
+  if (!hasPythonUtf8) {
+    env.PYTHONUTF8 = "1";
+  }
+  if (!hasPythonIoEncoding) {
+    env.PYTHONIOENCODING = "utf-8";
   }
   const sysRoot = baseEnv.SystemRoot || baseEnv.SYSTEMROOT || process.env.SystemRoot || "C:\\Windows";
   const extraDirs = [
@@ -236,6 +247,7 @@ interface BackgroundTask {
   startedAt: number;
   endedAt?: number;
   timeoutMs: number;
+  autoBackgrounded?: boolean;
   kill: () => void;
   waitForFinish: (maxWaitMs: number) => Promise<boolean>;
 }
@@ -258,6 +270,15 @@ function tailText(text: string, maxBytes: number): string {
 function hasPosixHeredoc(command: string): boolean {
   return /<<-?\s*['"]?[A-Za-z_][A-Za-z0-9_]*['"]?/.test(command) && !/@['"]\r?\n/.test(command);
 }
+
+function hasPowerShellSyntax(command: string): boolean {
+  return /\$[A-Za-z_][A-Za-z0-9_]*\s*=|\b(?:Get|Set|New|Remove|Select|Where|ForEach|Write|Invoke|Start|Stop)-[A-Za-z]+\b/i.test(
+    command,
+  );
+}
+
+const PS_CHAIN_HINT =
+  "\n[Hint: PowerShell 5.1 does not support `&&` or `||`. Use `;` (and check `$LASTEXITCODE`) or omit `shell` to auto-route to cmd/bash.]";
 
 class BackgroundTaskManager {
   private readonly tasks = new Map<string, BackgroundTask>();
@@ -416,6 +437,21 @@ class BackgroundTaskManager {
         t.kill();
       }
     }
+  }
+
+  public formatActiveAutoBackgroundNote(excludeId?: string): string {
+    const now = Date.now();
+    const active = Array.from(this.tasks.values()).filter(
+      (t) => t.status === "running" && t.autoBackgrounded && t.id !== excludeId,
+    );
+    if (active.length === 0) return "";
+    const parts = active.slice(0, 3).map((t) => {
+      const elapsed = Math.floor((now - t.startedAt) / 1000);
+      const cmd = t.command.replace(/\s+/g, " ").trim().slice(0, 48);
+      return `${t.id} (${elapsed}s: "${cmd}")`;
+    });
+    const extra = active.length > 3 ? ` +${active.length - 3} more` : "";
+    return `\n[Active background task(s): ${parts.join(", ")}${extra}. Call task(action="status"|"kill", id="...") if no longer needed.]`;
   }
 
   private _prune(): void {
@@ -1608,10 +1644,10 @@ export class PiToolset {
   private _toolWrite(args: Record<string, unknown>): ToolResult {
     const rawPath = args.path;
     if (typeof rawPath !== "string" || !rawPath.trim()) {
-      const keys = Object.keys(args).filter((k) => k !== "offset" && k !== "limit");
+      const keys = Object.keys(args).filter((k) => k !== "content");
       const hint = keys.includes("command") ? " Did you mean to call `bash`?" : "";
       throw new Error(
-        `\`path\` is required for \`read\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
+        `\`path\` is required for \`write\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
       );
     }
     const target = this.resolvePath(rawPath);
@@ -1638,10 +1674,10 @@ export class PiToolset {
   private _toolEdit(args: Record<string, unknown>): ToolResult {
     const rawPath = args.path;
     if (typeof rawPath !== "string" || !rawPath.trim()) {
-      const keys = Object.keys(args).filter((k) => k !== "offset" && k !== "limit");
+      const keys = Object.keys(args).filter((k) => k !== "oldText" && k !== "newText" && k !== "edits");
       const hint = keys.includes("command") ? " Did you mean to call `bash`?" : "";
       throw new Error(
-        `\`path\` is required for \`read\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
+        `\`path\` is required for \`edit\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
       );
     }
     const target = this.resolvePath(rawPath);
@@ -1880,11 +1916,7 @@ export class PiToolset {
     if (requestedShell === "powershell" || requestedShell === "cmd" || requestedShell === "bash") {
       return requestedShell;
     }
-    const hasPsSyntax =
-      /\$[A-Za-z_][A-Za-z0-9_]*\s*=|\b(?:Get|Set|New|Remove|Select|Where|ForEach|Write|Invoke|Start|Stop)-[A-Za-z]+\b/i.test(
-        command,
-      );
-    if (hasPsSyntax && !hasPosixHeredoc(command)) {
+    if (hasPowerShellSyntax(command) && !hasPosixHeredoc(command)) {
       return "powershell";
     }
     const hasPosixSignals =
@@ -1990,10 +2022,14 @@ export class PiToolset {
         const psRedirectErr =
           primaryRoute === "powershell" &&
           res.stderr.includes("The '<' operator is reserved for future use");
-        const needsFallback =
+        const psChainSeparatorErr =
+          primaryRoute === "powershell" &&
+          res.stderr.includes("is not a valid statement separator");
+        const canFallbackChain = psChainSeparatorErr && !hasPowerShellSyntax(command);
+        const autoPsErr =
           requestedShell === "auto" &&
           primaryRoute === "powershell" &&
-          (res.stderr.includes("is not a valid statement separator") ||
+          (psChainSeparatorErr ||
             res.stderr.includes("ParserError") ||
             res.stderr.includes("ParameterBindingException") ||
             res.stderr.includes("NamedParameterNotFound") ||
@@ -2004,7 +2040,7 @@ export class PiToolset {
           const remBash = Math.max(1000, timeoutMs - (Date.now() - started));
           res = await this._runBashFile(command, cwd, env, remBash);
           usedShell = "bash";
-        } else if (needsFallback) {
+        } else if (autoPsErr || canFallbackChain) {
           const preferBash =
             (hasPosixHeredoc(command) || /\b(ls|head|tail|wc|grep|awk|sed|cat|cut|xargs)\b/.test(command)) &&
             Boolean(bashExe);
@@ -2041,6 +2077,8 @@ export class PiToolset {
               }
             }
           }
+        } else if (psChainSeparatorErr) {
+          res.stderr = `${res.stderr}${PS_CHAIN_HINT}`;
         }
       }
     }
@@ -2165,9 +2203,10 @@ export class PiToolset {
         }),
       );
       const anyErr = results.some((r) => r.isError);
+      const activeNote = this.tasks.formatActiveAutoBackgroundNote();
       return {
         isError: anyErr,
-        content: [{ type: "text", text: results.map((r) => r.block).join("\n\n---\n\n") }],
+        content: [{ type: "text", text: results.map((r) => r.block).join("\n\n---\n\n") + activeNote }],
       };
     }
 
@@ -2202,6 +2241,9 @@ export class PiToolset {
 
     const finished = await task.waitForFinish(waitMs);
     if (!finished) {
+      if (!background) {
+        task.autoBackgrounded = true;
+      }
       const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
       this.recorder?.boundary("shell_exec", {
         command,
@@ -2211,12 +2253,14 @@ export class PiToolset {
         taskId: task.id,
         elapsedSec,
       });
+      const activeNote = this.tasks.formatActiveAutoBackgroundNote(task.id);
       return {
         isError: false,
-        content: [{ type: "text", text: this._formatRunningTaskText(task, elapsedSec, 12_000) }],
+        content: [{ type: "text", text: this._formatRunningTaskText(task, elapsedSec, 12_000) + activeNote }],
       };
     }
 
+    let chainHintSuffix = "";
     if (
       process.platform === "win32" &&
       !elevated &&
@@ -2227,10 +2271,13 @@ export class PiToolset {
       const stderr = task.stderr;
       const psRedirectErr =
         task.shell === "powershell" && stderr.includes("The '<' operator is reserved for future use");
+      const psChainSeparatorErr =
+        task.shell === "powershell" && stderr.includes("is not a valid statement separator");
+      const canFallbackChain = psChainSeparatorErr && !hasPowerShellSyntax(command);
       const autoPsErr =
         requestedShell === "auto" &&
         task.shell === "powershell" &&
-        (stderr.includes("is not a valid statement separator") ||
+        (psChainSeparatorErr ||
           stderr.includes("ParserError") ||
           stderr.includes("ParameterBindingException") ||
           stderr.includes("NamedParameterNotFound") ||
@@ -2240,7 +2287,7 @@ export class PiToolset {
       let fallbackSpec: { exe: string; args: string[]; shellLabel: string; cleanup: () => void } | null = null;
       if (psRedirectErr && bashExe) {
         fallbackSpec = this._prepareBashSpawn(command, bashExe);
-      } else if (autoPsErr) {
+      } else if (autoPsErr || canFallbackChain) {
         const preferBash =
           (hasPosixHeredoc(command) ||
             /\b(ls|head|tail|wc|grep|awk|sed|cat|cut|xargs)\b/.test(command)) &&
@@ -2250,6 +2297,8 @@ export class PiToolset {
         } else {
           fallbackSpec = this._prepareCmdSpawn(command);
         }
+      } else if (psChainSeparatorErr) {
+        chainHintSuffix = PS_CHAIN_HINT;
       }
 
       if (fallbackSpec) {
@@ -2267,10 +2316,14 @@ export class PiToolset {
         });
         const fbDone = await fbTask.waitForFinish(remWait);
         if (!fbDone) {
+          if (!background) {
+            fbTask.autoBackgrounded = true;
+          }
           const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
+          const activeNote = this.tasks.formatActiveAutoBackgroundNote(fbTask.id);
           return {
             isError: false,
-            content: [{ type: "text", text: this._formatRunningTaskText(fbTask, elapsedSec, 12_000) }],
+            content: [{ type: "text", text: this._formatRunningTaskText(fbTask, elapsedSec, 12_000) + activeNote }],
           };
         }
         if (fbTask.exitCode === 0 || psRedirectErr) {
@@ -2292,7 +2345,11 @@ export class PiToolset {
             stderr: fbRes.stderr,
           });
           const formatted = this._formatSingleExecOutput(fbRes, elapsedSec, cwd, timeoutSec, fbTask.shell);
-          return { isError: formatted.isError, content: [{ type: "text", text: formatted.text }] };
+          const activeNote = this.tasks.formatActiveAutoBackgroundNote();
+          return { isError: formatted.isError, content: [{ type: "text", text: formatted.text + activeNote }] };
+        }
+        if (psChainSeparatorErr) {
+          chainHintSuffix = PS_CHAIN_HINT;
         }
       }
     }
@@ -2315,9 +2372,10 @@ export class PiToolset {
       stderr: res.stderr,
     });
     const formatted = this._formatSingleExecOutput(res, elapsedSec, cwd, timeoutSec, task.shell);
+    const activeNote = this.tasks.formatActiveAutoBackgroundNote();
     return {
       isError: formatted.isError,
-      content: [{ type: "text", text: formatted.text }],
+      content: [{ type: "text", text: formatted.text + chainHintSuffix + activeNote }],
     };
   }
 

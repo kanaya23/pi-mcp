@@ -1314,3 +1314,130 @@ test("QOL config & harness: workspace pin/remove, remembered boundary, muted ski
     await h.cleanup();
   }
 });
+
+test("Session hardening: PYTHONUTF8 env, PS here-string rule, explicit powershell && fallback/hint, auto-bg reminder, write/edit error labels", async () => {
+  // 1. getWindowsEnv defaults PYTHONUTF8 and PYTHONIOENCODING without overriding explicit values
+  const defaultEnv = getWindowsEnv({ SystemRoot: process.env.SystemRoot || "C:\\Windows" });
+  assert.equal(defaultEnv.PYTHONUTF8, "1");
+  assert.equal(defaultEnv.PYTHONIOENCODING, "utf-8");
+
+  const customEnv = getWindowsEnv({
+    SystemRoot: process.env.SystemRoot || "C:\\Windows",
+    pythonutf8: "0",
+    PYTHONIOENCODING: "latin-1",
+  });
+  assert.equal(customEnv.pythonutf8, "0");
+  assert.equal("PYTHONUTF8" in customEnv, false);
+  assert.equal(customEnv.PYTHONIOENCODING, "latin-1");
+
+  const h = await createHarness({ securityMode: "turbo" });
+  try {
+    const token = h.config.bearerToken;
+    const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
+    const sid = String(init.headers["mcp-session-id"]);
+
+    // 2. establish() includes PowerShell 5.1 here-string guidance
+    const est = await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 1, sid);
+    const estText = (est.json.result as { content: Array<{ text: string }> }).content[0].text;
+    assert.match(estText, /@' \.\.\. '@ \| python -/);
+
+    // 3a. Explicit shell='powershell' with plain && chain falls back to cmd and succeeds
+    const chainOk = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "bash", arguments: { shell: "powershell", command: "echo ps_fb_1 && echo ps_fb_2" } },
+      2,
+      sid,
+    );
+    const chainOkBody = chainOk.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(Boolean(chainOkBody.isError), false);
+    assert.match(chainOkBody.content[0].text, /ps_fb_1/);
+    assert.match(chainOkBody.content[0].text, /ps_fb_2/);
+
+    // 3b. Explicit shell='powershell' with PowerShell cmdlet + && returns the ';' hint
+    const chainHint = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      {
+        name: "bash",
+        arguments: { shell: "powershell", command: "Write-Output a && Write-Output b" },
+      },
+      3,
+      sid,
+    );
+    const chainHintBody = chainHint.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(chainHintBody.isError, true);
+    assert.match(chainHintBody.content[0].text, /does not support `&&`/);
+
+    // 4. Auto-backgrounded task emits 1-line active reminder on subsequent bash call until killed
+    const autoBg = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "bash", arguments: { command: "Start-Sleep -Seconds 30", wait_ms: 250 } },
+      4,
+      sid,
+    );
+    const autoBgText = (autoBg.json.result as { content: Array<{ text: string }> }).content[0].text;
+    const idMatch = autoBgText.match(/task_id=(task_[a-f0-9]+)/);
+    assert.ok(idMatch, `Expected auto-backgrounded task_id, got: ${autoBgText}`);
+    const bgId = idMatch[1];
+
+    const followUp = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "bash", arguments: { command: "echo next_ok" } },
+      5,
+      sid,
+    );
+    const followUpText = (followUp.json.result as { content: Array<{ text: string }> }).content[0].text;
+    assert.match(followUpText, /\[Active background task\(s\):/);
+    assert.match(followUpText, new RegExp(bgId));
+
+    await rpc(h.port, token, "tools/call", { name: "task", arguments: { action: "kill", id: bgId } }, 6, sid);
+    const afterKill = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "bash", arguments: { command: "echo clean_ok" } },
+      7,
+      sid,
+    );
+    const afterKillText = (afterKill.json.result as { content: Array<{ text: string }> }).content[0].text;
+    assert.doesNotMatch(afterKillText, /\[Active background task\(s\):/);
+
+    // 5. Missing path error labels match write / edit (not read)
+    const badWrite = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "write", arguments: { content: "hi" } },
+      8,
+      sid,
+    );
+    assert.equal((badWrite.json.result as { isError?: boolean }).isError, true);
+    assert.match(
+      (badWrite.json.result as { content: Array<{ text: string }> }).content[0].text,
+      /`path` is required for `write`/,
+    );
+
+    const badEdit = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "edit", arguments: { oldText: "a", newText: "b" } },
+      9,
+      sid,
+    );
+    assert.equal((badEdit.json.result as { isError?: boolean }).isError, true);
+    assert.match(
+      (badEdit.json.result as { content: Array<{ text: string }> }).content[0].text,
+      /`path` is required for `edit`/,
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
