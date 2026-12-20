@@ -1,0 +1,10 @@
+node_modules/
+dist/
+out/
+out-test/
+journal.md
+*.log
+boundary*.log
+trace*.log
+trace_crash_*.log
+blob_*.bin

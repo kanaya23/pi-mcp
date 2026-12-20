@@ -1,0 +1,54 @@
+{
+  "name": "pi-mcp-mediator",
+  "productName": "Pi-MCP",
+  "version": "2.1.0",
+  "description": "Portable Windows Electron Mediator for Pi-MCP with zero-admin Cloudflare/SSH tunnels, optional Tailscale Funnel, security modes, and CLI skill parity.",
+  "main": "out/main/index.js",
+  "scripts": {
+    "build:main": "tsc -p tsconfig.json",
+    "build:renderer": "tsc -p tsconfig.renderer.json",
+    "build:assets": "node scripts/copy-renderer.mjs",
+    "build": "npm run build:main && npm run build:renderer && npm run build:assets",
+    "start": "npm run build && electron .",
+    "test": "tsc -p tsconfig.test.json && node --test out-test/tests/*.test.js",
+    "dist": "npm run build && electron-builder --win portable dir"
+  },
+  "keywords": [
+    "mcp",
+    "electron",
+    "tailscale",
+    "antigravity",
+    "gemini"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "electron": "^33.3.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2"
+  },
+  "build": {
+    "appId": "io.github.kanaya23.pimcp",
+    "productName": "Pi-MCP",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "out/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "dir"
+      ],
+      "icon": "assets/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "Pi-MCP.exe"
+    },
+    "asar": true
+  }
+}

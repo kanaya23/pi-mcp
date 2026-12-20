@@ -1,0 +1,430 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { InstructionsConfig, SecurityMode, ThemeMode, TunnelProvider } from "../shared/types";
+
+export interface MediatorConfigOptions {
+  host?: string;
+  port?: number;
+  rootDir?: string;
+  dataDir?: string;
+  publicUrl?: string;
+  authMode?: "oauth" | "bearer" | "none";
+  unrestricted?: boolean;
+  readOnly?: boolean;
+  securityMode?: SecurityMode;
+  includeGlobalAgentsSkills?: boolean;
+  autoStartFunnel?: boolean;
+  tunnelProvider?: TunnelProvider;
+  theme?: ThemeMode;
+}
+
+interface StoredCredentials {
+  client_id?: string;
+  client_secret?: string;
+  admin_password?: string;
+  bearer_token?: string;
+}
+
+interface StoredPrefs {
+  rootDir?: string;
+  recentWorkspaces?: string[];
+  pinnedWorkspaces?: string[];
+  rememberWorkspaceBoundary?: boolean;
+  workspaceBoundaries?: Record<string, boolean>;
+  mutedSkills?: string[];
+  instructions?: Partial<InstructionsConfig>;
+  securityMode?: SecurityMode;
+  unrestricted?: boolean;
+  includeGlobalAgentsSkills?: boolean;
+  autoStartFunnel?: boolean;
+  tunnelProvider?: TunnelProvider;
+  theme?: ThemeMode;
+}
+
+function normPathKey(p: string): string {
+  const abs = path.resolve(p);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
+function tokenHex(bytes: number): string {
+  return crypto.randomBytes(bytes).toString("hex");
+}
+
+function tokenUrlSafe(bytes: number): string {
+  return crypto.randomBytes(bytes).toString("base64url");
+}
+
+function atomicWriteJson(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: "utf-8", mode: 0o600 });
+  fs.renameSync(tmpPath, filePath);
+}
+
+export class Config {
+  public host: string;
+  public port: number;
+  public rootDir: string;
+  public dataDir: string;
+  public publicUrl: string;
+  public authMode: "oauth" | "bearer" | "none";
+  public unrestricted: boolean;
+  public readOnly: boolean;
+  public securityMode: SecurityMode;
+  public includeGlobalAgentsSkills: boolean;
+  public autoStartFunnel: boolean;
+  public tunnelProvider: TunnelProvider;
+  public theme: ThemeMode;
+  public recentWorkspaces: string[] = [];
+  public pinnedWorkspaces: string[] = [];
+  public rememberWorkspaceBoundary = true;
+  public workspaceBoundaries: Record<string, boolean> = {};
+  public mutedSkills: string[] = [];
+  public instructions: InstructionsConfig = {
+    customHook: "",
+    includeGlobalGeminiMd: true,
+    includeWorkspaceAgentsMd: true,
+    includeJournalSummary: true,
+    customFiles: [],
+  };
+
+  public maxOutputBytes = 40_000;
+  public maxReadLines = 800;
+  public defaultBashTimeout = 60;
+  public maxImageDim = 1280;
+  public jpegQuality = 82;
+
+  public clientId = "";
+  public clientSecret = "";
+  public adminPassword = "";
+  public bearerToken = "";
+
+  private readonly _persistPrefs: boolean;
+
+  constructor(opts: MediatorConfigOptions = {}, persistPrefs = true) {
+    this._persistPrefs = persistPrefs;
+    this.host = opts.host ?? "127.0.0.1";
+    this.port = opts.port ?? 3847;
+    this.dataDir = path.resolve(
+      opts.dataDir ?? (process.env.PI_MCP_DATA_DIR || path.join(os.homedir(), ".pi-mcp")),
+    );
+    fs.mkdirSync(this.dataDir, { recursive: true });
+
+    const prefs = this._loadPrefs();
+    const initialRoot = opts.rootDir ?? prefs.rootDir ?? process.cwd();
+    this.rootDir = this._normalizeExistingDir(initialRoot);
+
+    this.publicUrl = opts.publicUrl ?? "";
+    this.authMode = opts.authMode ?? "oauth";
+    this.unrestricted = opts.unrestricted ?? prefs.unrestricted ?? false;
+    this.readOnly = opts.readOnly ?? false;
+    this.securityMode = opts.securityMode ?? prefs.securityMode ?? "turbo-guarded";
+    this.includeGlobalAgentsSkills =
+      opts.includeGlobalAgentsSkills ?? prefs.includeGlobalAgentsSkills ?? false;
+    this.autoStartFunnel = opts.autoStartFunnel ?? prefs.autoStartFunnel ?? true;
+    const validProviders: TunnelProvider[] = ["auto", "cloudflare", "ssh", "tailscale", "local"];
+    const candidateProvider = opts.tunnelProvider ?? prefs.tunnelProvider ?? "auto";
+    this.tunnelProvider = validProviders.includes(candidateProvider) ? candidateProvider : "auto";
+    this.theme = opts.theme ?? prefs.theme ?? "system";
+    this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
+    this.workspaceBoundaries =
+      prefs.workspaceBoundaries && typeof prefs.workspaceBoundaries === "object"
+        ? { ...prefs.workspaceBoundaries }
+        : {};
+    this.mutedSkills = Array.isArray(prefs.mutedSkills)
+      ? Array.from(new Set(prefs.mutedSkills.map((s) => String(s).trim().toLowerCase()).filter(Boolean)))
+      : [];
+
+    const savedInstr = prefs.instructions && typeof prefs.instructions === "object" ? prefs.instructions : {};
+    this.instructions = {
+      customHook: typeof savedInstr.customHook === "string" ? savedInstr.customHook : "",
+      includeGlobalGeminiMd: savedInstr.includeGlobalGeminiMd ?? true,
+      includeWorkspaceAgentsMd: savedInstr.includeWorkspaceAgentsMd ?? true,
+      includeJournalSummary: savedInstr.includeJournalSummary ?? true,
+      customFiles: Array.isArray(savedInstr.customFiles)
+        ? Array.from(new Set(savedInstr.customFiles.map((f) => path.resolve(String(f)))))
+        : [],
+    };
+
+    const existingPinned = Array.isArray(prefs.pinnedWorkspaces) ? prefs.pinnedWorkspaces : [];
+    this.pinnedWorkspaces = this._dedupeRecent(existingPinned, 12);
+    const existingRecent = Array.isArray(prefs.recentWorkspaces) ? prefs.recentWorkspaces : [];
+    this.recentWorkspaces = this._orderWorkspaces([this.rootDir, ...this.pinnedWorkspaces, ...existingRecent]);
+
+    this._loadOrInitCredentials();
+    if (this._persistPrefs) {
+      this._savePrefs();
+    }
+  }
+
+  get configPath(): string {
+    return path.join(this.dataDir, "config.json");
+  }
+
+  get statePath(): string {
+    return path.join(this.dataDir, "oauth_state.json");
+  }
+
+  get prefsPath(): string {
+    return path.join(this.dataDir, "mediator_prefs.json");
+  }
+
+  private _normalizeExistingDir(candidate: string): string {
+    try {
+      const resolved = path.resolve(candidate);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        return resolved;
+      }
+    } catch {
+      // ignore invalid path
+    }
+    const home = os.homedir();
+    return fs.existsSync(home) ? home : process.cwd();
+  }
+
+  private _dedupeRecent(items: string[], maxCount = 12): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (!item) continue;
+      try {
+        const resolved = path.resolve(item);
+        const key = normPathKey(resolved);
+        if (seen.has(key)) continue;
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+          seen.add(key);
+          out.push(resolved);
+          if (out.length >= maxCount) break;
+        }
+      } catch {
+        // ignore missing folders
+      }
+    }
+    return out;
+  }
+
+  private _orderWorkspaces(items: string[]): string[] {
+    const deduped = this._dedupeRecent(items, 12);
+    const pinnedSet = new Set(this.pinnedWorkspaces.map((p) => normPathKey(p)));
+    const pinned: string[] = [];
+    const regular: string[] = [];
+    for (const d of deduped) {
+      if (pinnedSet.has(normPathKey(d))) pinned.push(d);
+      else regular.push(d);
+    }
+    return [...pinned, ...regular];
+  }
+
+  private _loadPrefs(): StoredPrefs {
+    if (!fs.existsSync(this.prefsPath)) return {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.prefsPath, "utf-8")) as StoredPrefs;
+      return raw && typeof raw === "object" ? raw : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private _savePrefs(): void {
+    if (!this._persistPrefs) return;
+    const payload: StoredPrefs = {
+      rootDir: this.rootDir,
+      recentWorkspaces: this.recentWorkspaces,
+      pinnedWorkspaces: this.pinnedWorkspaces,
+      rememberWorkspaceBoundary: this.rememberWorkspaceBoundary,
+      workspaceBoundaries: this.workspaceBoundaries,
+      mutedSkills: this.mutedSkills,
+      instructions: this.instructions,
+      securityMode: this.securityMode,
+      unrestricted: this.unrestricted,
+      includeGlobalAgentsSkills: this.includeGlobalAgentsSkills,
+      autoStartFunnel: this.autoStartFunnel,
+      tunnelProvider: this.tunnelProvider,
+      theme: this.theme,
+    };
+    atomicWriteJson(this.prefsPath, payload);
+  }
+
+  private _loadOrInitCredentials(): void {
+    let saved: StoredCredentials = {};
+    if (fs.existsSync(this.configPath)) {
+      try {
+        saved = JSON.parse(fs.readFileSync(this.configPath, "utf-8")) as StoredCredentials;
+      } catch {
+        saved = {};
+      }
+    }
+
+    this.clientId =
+      process.env.PI_MCP_CLIENT_ID ||
+      saved.client_id ||
+      `pi-mcp-${tokenHex(6)}`;
+    this.clientSecret =
+      process.env.PI_MCP_CLIENT_SECRET ||
+      saved.client_secret ||
+      tokenUrlSafe(24);
+    this.adminPassword =
+      process.env.PI_MCP_ADMIN_PASSWORD ||
+      saved.admin_password ||
+      tokenUrlSafe(12);
+    this.bearerToken =
+      process.env.PI_MCP_BEARER_TOKEN ||
+      saved.bearer_token ||
+      tokenUrlSafe(32);
+
+    const newData = {
+      client_id: this.clientId,
+      client_secret: this.clientSecret,
+      admin_password: this.adminPassword,
+      bearer_token: this.bearerToken,
+    };
+
+    if (
+      saved.client_id !== newData.client_id ||
+      saved.client_secret !== newData.client_secret ||
+      saved.admin_password !== newData.admin_password ||
+      saved.bearer_token !== newData.bearer_token
+    ) {
+      atomicWriteJson(this.configPath, newData);
+    }
+  }
+
+  public setRootDir(newDir: string): string {
+    const resolved = path.resolve(newDir);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      throw new Error(`Folder does not exist: ${resolved}`);
+    }
+    this.rootDir = resolved;
+    const key = normPathKey(resolved);
+    if (this.rememberWorkspaceBoundary && typeof this.workspaceBoundaries[key] === "boolean") {
+      this.unrestricted = this.workspaceBoundaries[key];
+    }
+    this.recentWorkspaces = this._orderWorkspaces([resolved, ...this.recentWorkspaces]);
+    this._savePrefs();
+    return resolved;
+  }
+
+  public removeRecentWorkspace(dir: string): void {
+    const targetKey = normPathKey(dir);
+    if (targetKey === normPathKey(this.rootDir)) return;
+    this.recentWorkspaces = this.recentWorkspaces.filter((d) => normPathKey(d) !== targetKey);
+    this.pinnedWorkspaces = this.pinnedWorkspaces.filter((d) => normPathKey(d) !== targetKey);
+    this._savePrefs();
+  }
+
+  public togglePinWorkspace(dir: string): void {
+    const resolved = path.resolve(dir);
+    const targetKey = normPathKey(resolved);
+    const exists = this.pinnedWorkspaces.some((d) => normPathKey(d) === targetKey);
+    if (exists) {
+      this.pinnedWorkspaces = this.pinnedWorkspaces.filter((d) => normPathKey(d) !== targetKey);
+    } else {
+      this.pinnedWorkspaces = this._dedupeRecent([resolved, ...this.pinnedWorkspaces], 12);
+    }
+    this.recentWorkspaces = this._orderWorkspaces([this.rootDir, ...this.pinnedWorkspaces, ...this.recentWorkspaces]);
+    this._savePrefs();
+  }
+
+  public setRememberWorkspaceBoundary(remember: boolean): void {
+    this.rememberWorkspaceBoundary = remember;
+    if (remember) {
+      this.workspaceBoundaries[normPathKey(this.rootDir)] = this.unrestricted;
+    }
+    this._savePrefs();
+  }
+
+  public setSecurityMode(mode: SecurityMode): void {
+    this.securityMode = mode;
+    this._savePrefs();
+  }
+
+  public setUnrestricted(unrestricted: boolean): void {
+    this.unrestricted = unrestricted;
+    if (this.rememberWorkspaceBoundary) {
+      this.workspaceBoundaries[normPathKey(this.rootDir)] = unrestricted;
+    }
+    this._savePrefs();
+  }
+
+  public toggleMuteSkill(name: string): void {
+    const key = name.trim().replace(/^\/+/, "").toLowerCase();
+    if (!key) return;
+    if (this.mutedSkills.includes(key)) {
+      this.mutedSkills = this.mutedSkills.filter((s) => s !== key);
+    } else {
+      this.mutedSkills = [...this.mutedSkills, key].sort();
+    }
+    this._savePrefs();
+  }
+
+  public setCustomHook(text: string): void {
+    this.instructions = { ...this.instructions, customHook: text };
+    this._savePrefs();
+  }
+
+  public setDirectiveToggles(
+    patch: Partial<
+      Pick<
+        InstructionsConfig,
+        "includeGlobalGeminiMd" | "includeWorkspaceAgentsMd" | "includeJournalSummary"
+      >
+    >,
+  ): void {
+    this.instructions = {
+      ...this.instructions,
+      ...(typeof patch.includeGlobalGeminiMd === "boolean"
+        ? { includeGlobalGeminiMd: patch.includeGlobalGeminiMd }
+        : {}),
+      ...(typeof patch.includeWorkspaceAgentsMd === "boolean"
+        ? { includeWorkspaceAgentsMd: patch.includeWorkspaceAgentsMd }
+        : {}),
+      ...(typeof patch.includeJournalSummary === "boolean"
+        ? { includeJournalSummary: patch.includeJournalSummary }
+        : {}),
+    };
+    this._savePrefs();
+  }
+
+  public addInstructionFile(filePath: string): void {
+    const resolved = path.resolve(filePath);
+    const key = normPathKey(resolved);
+    if (!this.instructions.customFiles.some((f) => normPathKey(f) === key)) {
+      this.instructions = {
+        ...this.instructions,
+        customFiles: [...this.instructions.customFiles, resolved],
+      };
+      this._savePrefs();
+    }
+  }
+
+  public removeInstructionFile(filePath: string): void {
+    const key = normPathKey(filePath);
+    this.instructions = {
+      ...this.instructions,
+      customFiles: this.instructions.customFiles.filter((f) => normPathKey(f) !== key),
+    };
+    this._savePrefs();
+  }
+
+  public setIncludeGlobalAgentsSkills(include: boolean): void {
+    this.includeGlobalAgentsSkills = include;
+    this._savePrefs();
+  }
+
+  public setAutoStartFunnel(autoStart: boolean): void {
+    this.autoStartFunnel = autoStart;
+    this._savePrefs();
+  }
+
+  public setTunnelProvider(provider: TunnelProvider): void {
+    this.tunnelProvider = provider;
+    this._savePrefs();
+  }
+
+  public setTheme(theme: ThemeMode): void {
+    this.theme = theme;
+    this._savePrefs();
+  }
+}

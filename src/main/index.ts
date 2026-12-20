@@ -1,0 +1,602 @@
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  Notification,
+  shell,
+  Tray,
+} from "electron";
+import path from "node:path";
+import type {
+  ActiveTunnelProvider,
+  ApprovalRequest,
+  InstructionsConfig,
+  MediatorState,
+  SecurityMode,
+  ThemeMode,
+  TunnelProvider,
+  TunnelState,
+} from "../shared/types";
+import { Config } from "./config";
+import { FlightRecorder } from "./flight_recorder";
+import { ApprovalManager } from "./security";
+import { PiMCPServer } from "./server";
+import { SkillRegistry } from "./skills";
+import { TunnelManager } from "./tunnel";
+
+const NO_FUNNEL = process.argv.includes("--no-funnel");
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+let cleanupStarted = false;
+
+let tunnelState: TunnelState = "stopped";
+let activeTunnelProvider: ActiveTunnelProvider = "";
+let tunnelStatusNote = "";
+let tunnelError = "";
+
+const config = new Config({ port: 3847 });
+const recorder = new FlightRecorder(path.join(config.dataDir, "logs"));
+recorder.installCrashHooks(false);
+
+const skills = new SkillRegistry({
+  workspaceRoot: config.rootDir,
+  includeGlobalAgentsSkills: config.includeGlobalAgentsSkills,
+});
+
+const approvals = new ApprovalManager({
+  onChange: () => emitState(),
+  onNewRequest: (req) => notifyApprovalNeeded(req),
+});
+
+const mcpServer = new PiMCPServer({
+  config,
+  skills,
+  approvals,
+  recorder,
+  onActivityChange: () => emitState(),
+});
+
+const tunnel = new TunnelManager(config.dataDir);
+
+function resolveAppIconPath(): string {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, "app.asar", "assets", "icon.png")
+    : path.resolve(__dirname, "..", "..", "assets", "icon.png");
+}
+
+function buildState(): MediatorState {
+  const localUrl = `http://${config.host}:${config.port}/mcp`;
+  const mcpUrl = config.publicUrl ? `${config.publicUrl}/mcp` : localUrl;
+  return {
+    rootDir: config.rootDir,
+    recentWorkspaces: config.recentWorkspaces,
+    pinnedWorkspaces: config.pinnedWorkspaces,
+    rememberWorkspaceBoundary: config.rememberWorkspaceBoundary,
+    securityMode: config.securityMode,
+    unrestricted: config.unrestricted,
+    includeGlobalAgentsSkills: config.includeGlobalAgentsSkills,
+    autoStartFunnel: config.autoStartFunnel,
+    theme: config.theme,
+    resolvedDark: nativeTheme.shouldUseDarkColors,
+    tunnelState,
+    tunnelProvider: config.tunnelProvider,
+    activeTunnelProvider,
+    tunnelStatusNote,
+    tunnelError,
+    publicUrl: config.publicUrl,
+    workspaceEpoch: mcpServer.workspaceEpoch,
+    sessionEstablished: mcpServer.sessionEstablished,
+    logsDir: recorder.logsDir,
+    skills: skills.listSkills(),
+    mutedSkills: config.mutedSkills,
+    instructions: config.instructions,
+    detectedDirectives: skills.listDetectedDirectives({
+      workspaceRoot: config.rootDir,
+      instructions: config.instructions,
+    }),
+    runningTasks: mcpServer.toolset.listRunningTasks(),
+    sessionAllowedDirs: mcpServer.listAllowedDirs(),
+    pendingApprovals: approvals.listPending(),
+    activities: mcpServer.listActivities(),
+    connection: {
+      mcpUrl,
+      localUrl,
+      clientId: config.clientId,
+      clientSecret: config.clientSecret,
+      adminPassword: config.adminPassword,
+      bearerToken: config.bearerToken,
+    },
+  };
+}
+
+function emitState(): void {
+  const state = buildState();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("pi:state", state);
+  }
+  updateTrayMenu();
+}
+
+function showAndFocusWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function notifyApprovalNeeded(req: ApprovalRequest): void {
+  const shouldAlert =
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    !mainWindow.isVisible() ||
+    mainWindow.isMinimized() ||
+    !mainWindow.isFocused();
+
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused()) {
+    mainWindow.flashFrame(true);
+  }
+
+  if (shouldAlert && Notification.isSupported()) {
+    const n = new Notification({
+      title: req.riskLevel === "destructive" ? "Pi-MCP: Destructive Action Blocked" : "Pi-MCP: Approval Required",
+      body: `${req.toolName}: ${req.summary}`,
+      urgency: "critical",
+    });
+    n.on("click", () => showAndFocusWindow());
+    n.show();
+  }
+}
+
+async function startFunnelFlow(): Promise<MediatorState> {
+  if (tunnelState === "starting" || tunnelState === "live") {
+    return buildState();
+  }
+  if (config.tunnelProvider === "local") {
+    config.publicUrl = "";
+    activeTunnelProvider = "local";
+    tunnelState = "stopped";
+    tunnelStatusNote = "";
+    tunnelError = "";
+    emitState();
+    return buildState();
+  }
+  tunnelState = "starting";
+  tunnelStatusNote = "Initializing tunnel...";
+  tunnelError = "";
+  emitState();
+
+  try {
+    const res = await tunnel.start(
+      config.port,
+      config.tunnelProvider,
+      (note) => {
+        tunnelStatusNote = note;
+        emitState();
+      },
+      (prov, code) => {
+        if (cleanupStarted || tunnelState !== "live") return;
+        config.publicUrl = "";
+        activeTunnelProvider = "";
+        tunnelStatusNote = "";
+        tunnelState = "error";
+        tunnelError = `${prov} tunnel closed unexpectedly (code ${code ?? "null"}). Click Retry to reconnect.`;
+        emitState();
+      },
+    );
+    config.publicUrl = res.publicUrl;
+    activeTunnelProvider = res.activeProvider;
+    tunnelStatusNote = "";
+    tunnelState = res.publicUrl ? "live" : "stopped";
+    tunnelError = "";
+  } catch (err: unknown) {
+    activeTunnelProvider = "";
+    tunnelStatusNote = "";
+    tunnelState = "error";
+    tunnelError = err instanceof Error ? err.message : String(err);
+  }
+  emitState();
+  return buildState();
+}
+
+async function stopFunnelFlow(): Promise<MediatorState> {
+  if (tunnelState === "stopped" || tunnelState === "stopping") {
+    return buildState();
+  }
+  tunnelState = "stopping";
+  tunnelStatusNote = "";
+  tunnelError = "";
+  emitState();
+
+  try {
+    await tunnel.stop();
+    config.publicUrl = "";
+    activeTunnelProvider = "";
+    tunnelState = "stopped";
+  } catch (err: unknown) {
+    tunnelState = "error";
+    tunnelError = err instanceof Error ? err.message : String(err);
+  }
+  emitState();
+  return buildState();
+}
+
+function updateTrayMenu(): void {
+  if (!tray) return;
+  const isLive = tunnelState === "live" || tunnelState === "starting";
+  const menu = Menu.buildFromTemplate([
+    {
+      label: "Open Pi-MCP Mediator",
+      click: () => showAndFocusWindow(),
+    },
+    { type: "separator" },
+    {
+      label: "Security Mode",
+      submenu: [
+        {
+          label: "Turbo",
+          type: "radio",
+          checked: config.securityMode === "turbo",
+          click: () => {
+            config.setSecurityMode("turbo");
+            emitState();
+          },
+        },
+        {
+          label: "Turbo Guarded",
+          type: "radio",
+          checked: config.securityMode === "turbo-guarded",
+          click: () => {
+            config.setSecurityMode("turbo-guarded");
+            emitState();
+          },
+        },
+        {
+          label: "Request Review",
+          type: "radio",
+          checked: config.securityMode === "request-review",
+          click: () => {
+            config.setSecurityMode("request-review");
+            emitState();
+          },
+        },
+      ],
+    },
+    {
+      label: isLive ? "Stop Tunnel" : "Start Tunnel",
+      click: () => {
+        if (isLive) {
+          void stopFunnelFlow();
+        } else {
+          void startFunnelFlow();
+        }
+      },
+    },
+    { type: "separator" },
+    {
+      label: "Quit Pi-MCP",
+      click: () => {
+        void shutdownAndQuit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createTray(): void {
+  const iconImg = nativeImage.createFromPath(resolveAppIconPath());
+  tray = new Tray(iconImg.isEmpty() ? nativeImage.createEmpty() : iconImg);
+  tray.setToolTip("Pi-MCP Mediator");
+  tray.on("click", () => showAndFocusWindow());
+  tray.on("double-click", () => showAndFocusWindow());
+  updateTrayMenu();
+}
+
+function createWindow(): void {
+  const isDark = nativeTheme.shouldUseDarkColors;
+  const iconImg = nativeImage.createFromPath(resolveAppIconPath());
+  mainWindow = new BrowserWindow({
+    width: 920,
+    height: 680,
+    minWidth: 740,
+    minHeight: 520,
+    title: "Pi-MCP Mediator",
+    icon: iconImg.isEmpty() ? undefined : iconImg,
+    backgroundColor: isDark ? "#111318" : "#F8F9FA",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.resolve(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  mainWindow.on("focus", () => {
+    mainWindow?.flashFrame(false);
+  });
+
+  mainWindow.on("close", (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
+  const htmlPath = path.resolve(__dirname, "..", "renderer", "index.html");
+  void mainWindow.loadFile(htmlPath);
+}
+
+async function shutdownAndQuit(): Promise<void> {
+  if (cleanupStarted) return;
+  cleanupStarted = true;
+  isQuitting = true;
+  try {
+    await tunnel.stop();
+  } catch {
+    // ignore cleanup failure
+  }
+  try {
+    await mcpServer.stop();
+  } catch {
+    // ignore cleanup failure
+  }
+  tray?.destroy();
+  tray = null;
+  app.quit();
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle("pi:getState", () => buildState());
+
+  ipcMain.handle("pi:pickWorkspace", async () => {
+    if (!mainWindow) return buildState();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "Select Workspace Root",
+      defaultPath: config.rootDir,
+      properties: ["openDirectory"],
+    });
+    if (!res.canceled && res.filePaths[0]) {
+      config.setRootDir(res.filePaths[0]);
+      skills.refresh(config.rootDir, config.includeGlobalAgentsSkills);
+      mcpServer.bumpWorkspaceEpoch();
+      emitState();
+    }
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setWorkspace", (_e, dir: string) => {
+    config.setRootDir(dir);
+    skills.refresh(config.rootDir, config.includeGlobalAgentsSkills);
+    mcpServer.bumpWorkspaceEpoch();
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:removeRecentWorkspace", (_e, dir: string) => {
+    config.removeRecentWorkspace(dir);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:togglePinWorkspace", (_e, dir: string) => {
+    config.togglePinWorkspace(dir);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setRememberWorkspaceBoundary", (_e, remember: boolean) => {
+    config.setRememberWorkspaceBoundary(Boolean(remember));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setSecurityMode", (_e, mode: SecurityMode) => {
+    config.setSecurityMode(mode);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setUnrestricted", (_e, unrestricted: boolean) => {
+    config.setUnrestricted(Boolean(unrestricted));
+    mcpServer.bumpWorkspaceEpoch();
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setIncludeGlobalAgentsSkills", (_e, include: boolean) => {
+    config.setIncludeGlobalAgentsSkills(Boolean(include));
+    skills.refresh(config.rootDir, config.includeGlobalAgentsSkills);
+    mcpServer.bumpWorkspaceEpoch();
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setAutoStartFunnel", (_e, autoStart: boolean) => {
+    config.setAutoStartFunnel(Boolean(autoStart));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setTunnelProvider", async (_e, provider: TunnelProvider) => {
+    const valid: TunnelProvider[] = ["auto", "cloudflare", "ssh", "tailscale", "local"];
+    const next: TunnelProvider = valid.includes(provider) ? provider : "auto";
+    const changed = next !== config.tunnelProvider;
+    config.setTunnelProvider(next);
+    if (changed && tunnelState === "live") {
+      await stopFunnelFlow();
+      if (next !== "local") {
+        void startFunnelFlow();
+      }
+    }
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setTheme", (_e, theme: ThemeMode) => {
+    config.setTheme(theme);
+    nativeTheme.themeSource = theme;
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:startFunnel", () => startFunnelFlow());
+  ipcMain.handle("pi:stopFunnel", () => stopFunnelFlow());
+
+  ipcMain.handle("pi:newSession", () => {
+    mcpServer.resetSession();
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle(
+    "pi:resolveApproval",
+    (_e, id: string, approved: boolean, note?: string, allowScopeDir?: string) => {
+      approvals.resolveApproval(id, Boolean(approved), note, allowScopeDir);
+      emitState();
+      return buildState();
+    },
+  );
+
+  ipcMain.handle("pi:readSkillDocument", (_e, name: string) => {
+    return skills.readSkill(name);
+  });
+
+  ipcMain.handle("pi:toggleMuteSkill", (_e, name: string) => {
+    config.toggleMuteSkill(name);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setCustomHook", (_e, text: string) => {
+    config.setCustomHook(String(text ?? ""));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle(
+    "pi:setDirectiveToggles",
+    (
+      _e,
+      patch: Partial<
+        Pick<
+          InstructionsConfig,
+          "includeGlobalGeminiMd" | "includeWorkspaceAgentsMd" | "includeJournalSummary"
+        >
+      >,
+    ) => {
+      config.setDirectiveToggles(patch || {});
+      emitState();
+      return buildState();
+    },
+  );
+
+  ipcMain.handle("pi:pickInstructionFile", async () => {
+    if (!mainWindow) return buildState();
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "Attach Instruction Markdown File",
+      defaultPath: config.rootDir,
+      properties: ["openFile", "multiSelections"],
+      filters: [
+        { name: "Markdown & Text", extensions: ["md", "txt", "markdown"] },
+        { name: "All Files", extensions: ["*"] },
+      ],
+    });
+    if (!res.canceled && res.filePaths.length > 0) {
+      for (const fp of res.filePaths) {
+        config.addInstructionFile(fp);
+      }
+      emitState();
+    }
+    return buildState();
+  });
+
+  ipcMain.handle("pi:removeInstructionFile", (_e, filePath: string) => {
+    config.removeInstructionFile(filePath);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:previewEstablishPayload", () => {
+    return mcpServer.toolset.previewEstablishPayload(mcpServer.workspaceEpoch);
+  });
+
+  ipcMain.handle("pi:killBackgroundTask", (_e, id: string) => {
+    mcpServer.toolset.killTaskById(String(id || ""));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:revokeAllowedDir", (_e, dir: string) => {
+    mcpServer.revokeAllowedDir(String(dir || ""));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:openFolder", async (_e, dirPath: string) => {
+    if (dirPath) await shell.openPath(String(dirPath));
+  });
+
+  ipcMain.handle("pi:openFile", async (_e, filePath: string) => {
+    if (filePath) await shell.openPath(String(filePath));
+  });
+
+  ipcMain.handle("pi:openLogsFolder", async () => {
+    await shell.openPath(recorder.logsDir);
+  });
+
+  ipcMain.handle("pi:copyText", (_e, text: string) => {
+    clipboard.writeText(String(text || ""));
+  });
+
+  ipcMain.handle("pi:quitApp", () => {
+    void shutdownAndQuit();
+  });
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    showAndFocusWindow();
+  });
+
+  app.whenReady().then(async () => {
+    app.setAppUserModelId("io.github.kanaya23.pimcp");
+    nativeTheme.themeSource = config.theme;
+    nativeTheme.on("updated", () => emitState());
+
+    registerIpcHandlers();
+    await mcpServer.start();
+    createTray();
+    createWindow();
+
+    if (!NO_FUNNEL && config.autoStartFunnel) {
+      void startFunnelFlow();
+    }
+  });
+
+  app.on("before-quit", (e) => {
+    if (!cleanupStarted) {
+      e.preventDefault();
+      void shutdownAndQuit();
+    }
+  });
+
+  app.on("window-all-closed", () => {
+    // Stay resident in Windows system tray until Quit is chosen
+  });
+
+  process.on("SIGINT", () => void shutdownAndQuit());
+  process.on("SIGTERM", () => void shutdownAndQuit());
+}
