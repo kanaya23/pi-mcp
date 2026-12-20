@@ -11,13 +11,99 @@ const CLOUDFLARED_WIN_URL =
 const MIN_CLOUDFLARED_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 8;
 
+const SSH_IGNORED_HOSTS = new Set([
+  "admin.localhost.run",
+  "localhost.run",
+  "dashboard.pinggy.io",
+  "pinggy.io",
+]);
+
 export function extractTunnelUrl(text: string, kind: "cloudflare" | "ssh"): string | null {
   if (kind === "cloudflare") {
-    const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-    return match ? match[0].toLowerCase() : null;
+    const matches = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/gi) ?? [];
+    for (const raw of matches) {
+      const lower = raw.toLowerCase();
+      if (lower === "https://api.trycloudflare.com") continue;
+      return lower;
+    }
+    return null;
   }
-  const match = text.match(/https:\/\/[a-z0-9-]+\.(?:lhr\.life|localhost\.run)/i);
-  return match ? match[0].toLowerCase() : null;
+  const matches =
+    text.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:lhr\.life|pinggy-free\.link|pinggy\.net|localhost\.run)/gi) ??
+    [];
+  for (const raw of matches) {
+    const lower = raw.toLowerCase();
+    try {
+      const host = new URL(lower).hostname.toLowerCase();
+      if (SSH_IGNORED_HOSTS.has(host)) continue;
+      return lower;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+export interface HealthProbeResult {
+  ok: boolean;
+  status: number;
+  detail: string;
+}
+
+export function probeTunnelHealth(baseUrl: string, timeoutMs = 8_000): Promise<HealthProbeResult> {
+  return new Promise((resolve) => {
+    let urlObj: URL;
+    try {
+      urlObj = new URL("/health", baseUrl);
+    } catch {
+      resolve({ ok: false, status: 0, detail: `Invalid URL: ${baseUrl}` });
+      return;
+    }
+    const client = urlObj.protocol === "http:" ? http : https;
+    const req = client.get(
+      urlObj,
+      {
+        timeout: timeoutMs,
+        headers: {
+          "User-Agent": "Pi-MCP-Mediator/2.1.1",
+          Accept: "application/json",
+          "Cache-Control": "no-cache",
+        },
+      },
+      (res) => {
+        let body = "";
+        res.on("data", (c: Buffer) => {
+          if (body.length < 4096) body += c.toString("utf-8");
+        });
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          if (status === 200) {
+            try {
+              const parsed = JSON.parse(body) as { status?: string };
+              if (parsed.status === "ok") {
+                resolve({ ok: true, status, detail: "ok" });
+                return;
+              }
+            } catch {
+              // non-JSON 200 (e.g. captive portal / warning page)
+            }
+          }
+          const is1033 = status === 530 || /error\s*1033|argo\s*tunnel/i.test(body);
+          const detail = is1033
+            ? "Cloudflare Error 1033 (tunnel edge not connected)"
+            : `HTTP ${status}${body ? `: ${body.replace(/\s+/g, " ").trim().slice(0, 100)}` : ""}`;
+          resolve({ ok: false, status, detail });
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, status: 0, detail: "Health probe timed out" });
+    });
+    req.on("error", (err) => {
+      resolve({ ok: false, status: 0, detail: err.message });
+    });
+  });
 }
 
 function findOnPath(names: string[]): string | null {
@@ -79,7 +165,7 @@ function downloadFileWithRedirects(
       parsed,
       {
         headers: {
-          "User-Agent": "Pi-MCP-Mediator/2.1",
+          "User-Agent": "Pi-MCP-Mediator/2.1.1",
           Accept: "*/*",
         },
         timeout: 30_000,
@@ -225,20 +311,59 @@ export class TunnelManager {
     return this.activeProvider;
   }
 
+  private async _waitForHealthyTunnel(
+    publicUrl: string,
+    label: string,
+    maxWaitMs: number,
+    onProgress?: (note: string) => void,
+    isChildAlive?: () => boolean,
+    initialDelayMs = 0,
+  ): Promise<void> {
+    if (initialDelayMs > 0) {
+      onProgress?.(`Waiting for ${label} DNS propagation...`);
+      await new Promise((r) => setTimeout(r, initialDelayMs));
+    }
+    const deadline = Date.now() + maxWaitMs;
+    let attempt = 0;
+    let lastDetail = "not reachable";
+
+    while (Date.now() < deadline) {
+      if (isChildAlive && !isChildAlive()) {
+        throw new Error(`${label} exited before becoming healthy (${lastDetail}).`);
+      }
+      attempt += 1;
+      onProgress?.(`Verifying ${label} (${attempt})...`);
+      const res = await probeTunnelHealth(publicUrl, Math.min(7_000, Math.max(1_500, deadline - Date.now())));
+      if (res.ok) return;
+      lastDetail = res.detail;
+      if (Date.now() >= deadline) break;
+      const retryMs = /ENOTFOUND/i.test(res.detail) ? 3_000 : 1_500;
+      await new Promise((r) => setTimeout(r, retryMs));
+    }
+
+    throw new Error(`${label} health check failed: ${lastDetail}`);
+  }
+
   private _spawnAndWaitForUrl(
     exe: string,
     args: string[],
     kind: "cloudflare" | "ssh",
+    label: string,
     timeoutMs: number,
+    requireRegisteredLine: boolean,
+    onProgress?: (note: string) => void,
     onExit?: (code: number | null) => void,
-  ): Promise<string> {
+  ): Promise<{ publicUrl: string; child: ChildProcess }> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let outputTail = "";
+      let foundUrl: string | null = null;
+      let registered = !requireRegisteredLine;
 
+      // Keep stdin piped for SSH tunnels so pinggy-443 / localhost.run do not exit on EOF
       const child = spawn(exe, args, {
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: kind === "ssh" ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
       });
       this.activeChild = child;
 
@@ -247,20 +372,38 @@ export class TunnelManager {
         settled = true;
         if (this.activeChild === child) this.activeChild = null;
         terminateChild(child);
-        reject(new Error(`Timed out waiting for ${kind} tunnel URL (${Math.round(timeoutMs / 1000)}s).`));
+        const reason = foundUrl && !registered
+          ? `got URL ${foundUrl} but edge connector never registered (Error 1033 risk)`
+          : `timed out waiting for tunnel URL (${Math.round(timeoutMs / 1000)}s)`;
+        reject(new Error(`${label}: ${reason}.`));
       }, timeoutMs);
       timer.unref?.();
 
+      const tryResolve = () => {
+        if (settled || !foundUrl || !registered) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ publicUrl: foundUrl, child });
+      };
+
       const inspect = (chunk: Buffer) => {
         const text = chunk.toString("utf-8");
-        outputTail = (outputTail + text).slice(-6000);
+        outputTail = (outputTail + text).slice(-8000);
         if (settled) return;
-        const url = extractTunnelUrl(outputTail, kind);
-        if (url) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(url);
+
+        if (!foundUrl) {
+          const url = extractTunnelUrl(outputTail, kind);
+          if (url) {
+            foundUrl = url;
+            if (!registered) {
+              onProgress?.(`Waiting for ${label} edge registration...`);
+            }
+          }
         }
+        if (!registered && /Registered tunnel connection/i.test(outputTail)) {
+          registered = true;
+        }
+        tryResolve();
       };
 
       child.stdout?.on("data", inspect);
@@ -280,7 +423,7 @@ export class TunnelManager {
           settled = true;
           clearTimeout(timer);
           const snippet = outputTail.replace(/\s+/g, " ").trim().slice(-240);
-          reject(new Error(`${kind} tunnel exited early (code ${code ?? "null"})${snippet ? `: ${snippet}` : ""}`));
+          reject(new Error(`${label} exited early (code ${code ?? "null"})${snippet ? `: ${snippet}` : ""}`));
           return;
         }
         onExit?.(code);
@@ -302,14 +445,40 @@ export class TunnelManager {
       "--no-autoupdate",
       "--protocol",
       "http2",
+      "--edge-ip-version",
+      "4",
     ];
-    const publicUrl = await this._spawnAndWaitForUrl(exe, args, "cloudflare", 35_000, onUnexpectedExit);
+    const { publicUrl, child } = await this._spawnAndWaitForUrl(
+      exe,
+      args,
+      "cloudflare",
+      "Cloudflare",
+      30_000,
+      true,
+      onProgress,
+      onUnexpectedExit,
+    );
+    try {
+      await this._waitForHealthyTunnel(
+        publicUrl,
+        "Cloudflare",
+        18_000,
+        onProgress,
+        () => this.activeChild === child && child.exitCode === null,
+        2_500,
+      );
+    } catch (err) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw err;
+    }
     this.activeProvider = "cloudflare";
     return { publicUrl, activeProvider: "cloudflare" };
   }
 
-  private async _startSsh(
-    localPort: number,
+  private async _startSshEndpoint(
+    endpointLabel: string,
+    args: string[],
     onProgress?: (note: string) => void,
     onUnexpectedExit?: (code: number | null) => void,
   ): Promise<TunnelStartResult> {
@@ -317,28 +486,102 @@ export class TunnelManager {
     if (!sshExe) {
       throw new Error("Windows OpenSSH (ssh.exe) not found on this machine.");
     }
-    onProgress?.("Connecting SSH tunnel (localhost.run)...");
-    const args = [
-      "-T",
-      "-o",
-      "StrictHostKeyChecking=no",
-      "-o",
-      "UserKnownHostsFile=NUL",
-      "-o",
-      "ServerAliveInterval=30",
-      "-o",
-      "ServerAliveCountMax=3",
-      "-o",
-      "ExitOnForwardFailure=yes",
-      "-o",
-      "ConnectTimeout=15",
-      "-R",
-      `80:127.0.0.1:${localPort}`,
-      "nokey@localhost.run",
-    ];
-    const publicUrl = await this._spawnAndWaitForUrl(sshExe, args, "ssh", 30_000, onUnexpectedExit);
+    onProgress?.(`Connecting ${endpointLabel}...`);
+    const { publicUrl, child } = await this._spawnAndWaitForUrl(
+      sshExe,
+      args,
+      "ssh",
+      endpointLabel,
+      25_000,
+      false,
+      onProgress,
+      onUnexpectedExit,
+    );
+    try {
+      await this._waitForHealthyTunnel(
+        publicUrl,
+        endpointLabel,
+        15_000,
+        onProgress,
+        () => this.activeChild === child && child.exitCode === null,
+      );
+    } catch (err) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw err;
+    }
     this.activeProvider = "ssh";
     return { publicUrl, activeProvider: "ssh" };
+  }
+
+  private async _startSsh(
+    localPort: number,
+    onProgress?: (note: string) => void,
+    onUnexpectedExit?: (code: number | null) => void,
+  ): Promise<TunnelStartResult> {
+    const errors: string[] = [];
+
+    // 1. Pinggy over TCP 443 (works even when campus/corporate Wi-Fi blocks outbound SSH port 22)
+    try {
+      return await this._startSshEndpoint(
+        "SSH tunnel (pinggy:443)",
+        [
+          "-p",
+          "443",
+          "-T",
+          "-o",
+          "StrictHostKeyChecking=no",
+          "-o",
+          "UserKnownHostsFile=NUL",
+          "-o",
+          "ServerAliveInterval=30",
+          "-o",
+          "ServerAliveCountMax=3",
+          "-o",
+          "ExitOnForwardFailure=yes",
+          "-o",
+          "ConnectTimeout=12",
+          "-R",
+          `0:127.0.0.1:${localPort}`,
+          "a.pinggy.io",
+        ],
+        onProgress,
+        onUnexpectedExit,
+      );
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+
+    // 2. localhost.run fallback (port 22)
+    try {
+      return await this._startSshEndpoint(
+        "SSH tunnel (localhost.run)",
+        [
+          "-T",
+          "-o",
+          "StrictHostKeyChecking=no",
+          "-o",
+          "UserKnownHostsFile=NUL",
+          "-o",
+          "ServerAliveInterval=30",
+          "-o",
+          "ServerAliveCountMax=3",
+          "-o",
+          "ExitOnForwardFailure=yes",
+          "-o",
+          "ConnectTimeout=12",
+          "-R",
+          `80:127.0.0.1:${localPort}`,
+          "nokey@localhost.run",
+        ],
+        onProgress,
+        onUnexpectedExit,
+      );
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+
+    throw new Error(errors.join(" | "));
   }
 
   private async _startTailscale(
@@ -373,7 +616,7 @@ export class TunnelManager {
       return this._startSsh(localPort, onProgress, (code) => onUnexpectedExit?.("ssh", code));
     }
 
-    // auto: Tailscale (if installed + signed in) -> Cloudflare Quick Tunnel (http2 TCP 443) -> SSH (localhost.run)
+    // auto: Tailscale (if installed + signed in) -> Cloudflare Quick Tunnel (http2 + health probe) -> SSH (pinggy:443 -> localhost.run)
     const errors: string[] = [];
     if (await this.tailscale.hasActiveLogin()) {
       try {
