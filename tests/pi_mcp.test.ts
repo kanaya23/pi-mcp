@@ -14,7 +14,15 @@ import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
 import { getWindowsEnv } from "../src/main/tools";
-import { checkTcpReachable, extractTunnelUrl, findSshCli, probeTunnelHealth, TunnelManager } from "../src/main/tunnel";
+import {
+  checkTcpReachable,
+  detectNgrokFatalError,
+  extractTunnelUrl,
+  findSshCli,
+  hasLocalNgrokAuthToken,
+  probeTunnelHealth,
+  TunnelManager,
+} from "../src/main/tunnel";
 
 function makeMinimalPng(width = 8, height = 8): Buffer {
   const raw = Buffer.alloc((width * 3 + 1) * height, 0x40);
@@ -1463,8 +1471,28 @@ test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and pr
     "Upgrade to Pinggy Pro https://dashboard.pinggy.io\nhttps://cyuoy-103-130-18-229.run.pinggy-free.link\n";
   assert.equal(extractTunnelUrl(pinggyLog, "ssh"), "https://cyuoy-103-130-18-229.run.pinggy-free.link");
 
-  // 2b. Health probe rejects Cloudflare Error 1033 (HTTP 530) and accepts JSON {"status":"ok"}
+  // 2c. ngrok URL extraction (JSON log, plain text, custom static domain) & fatal error detection
+  const ngrokJsonLog =
+    '{"t":"2026-12-20T05:00:00Z","lvl":"info","msg":"client session established"}\n' +
+    '{"t":"2026-12-20T05:00:01Z","lvl":"info","msg":"started tunnel","url":"https://abc-123.ngrok-free.app"}\n';
+  assert.equal(extractTunnelUrl(ngrokJsonLog, "ngrok"), "https://abc-123.ngrok-free.app");
+  assert.equal(extractTunnelUrl("Forwarding https://demo-99.ngrok.io -> http://127.0.0.1:3847", "ngrok"), "https://demo-99.ngrok.io");
+  assert.equal(
+    extractTunnelUrl('{"msg":"started tunnel","url":"https://custom.example.com/"}', "ngrok", "custom.example.com"),
+    "https://custom.example.com",
+  );
+  assert.match(detectNgrokFatalError("ERR_NGROK_4018 authentication failed") || "", /authtoken/i);
+  assert.match(detectNgrokFatalError("ERR_NGROK_108 limited to 1 simultaneous ngrok agent session") || "", /already running/i);
+  assert.equal(detectNgrokFatalError("started tunnel"), null);
+
+  // 2d. hasLocalNgrokAuthToken recognizes NGROK_AUTHTOKEN env var
+  assert.equal(hasLocalNgrokAuthToken({ NGROK_AUTHTOKEN: "tok_test_123", USERPROFILE: os.tmpdir(), LOCALAPPDATA: "" }), true);
+  assert.equal(hasLocalNgrokAuthToken({ NGROK_AUTHTOKEN: "", USERPROFILE: os.tmpdir(), LOCALAPPDATA: "" }), false);
+
+  // 2b. Health probe rejects Cloudflare Error 1033 (HTTP 530), sends ngrok-skip-browser-warning, and accepts JSON {"status":"ok"}
+  let lastProbeSkipHeader: string | string[] | undefined;
   const mockSrv = http.createServer((req, res) => {
+    lastProbeSkipHeader = req.headers["ngrok-skip-browser-warning"];
     if (req.url === "/health" && mockSrvMode === "1033") {
       res.writeHead(530, { "Content-Type": "text/html" });
       res.end("<html>Error 1033 Argo Tunnel error</html>");
@@ -1479,6 +1507,7 @@ test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and pr
   try {
     const badProbe = await probeTunnelHealth(`http://127.0.0.1:${mockPort}`, 2000);
     assert.equal(badProbe.ok, false);
+    assert.equal(lastProbeSkipHeader, "true");
     assert.match(badProbe.detail, /1033/);
     mockSrvMode = "ok";
     const okProbe = await probeTunnelHealth(`http://127.0.0.1:${mockPort}`, 2000);
@@ -1494,14 +1523,25 @@ test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and pr
     assert.ok(findSshCli(), "Expected Windows OpenSSH ssh.exe to be found");
   }
 
-  // 4. Local mode returns immediately with empty publicUrl and activeProvider='local'
+  // 4. Local mode returns immediately; ngrok authtoken lives only in config.json (not mediator_prefs.json) and domain is sanitized
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-tunnel-"));
   try {
     const cfg = new Config({ dataDir: tmpData, port: 0 }, true);
     assert.equal(cfg.tunnelProvider, "auto");
-    cfg.setTunnelProvider("cloudflare");
+    cfg.setTunnelProvider("ngrok");
+    cfg.setNgrokConfig("  tok_secret_abc  ", "  https://My-App.ngrok-free.app/some/path  ");
+    assert.equal(cfg.ngrokAuthToken, "tok_secret_abc");
+    assert.equal(cfg.ngrokDomain, "my-app.ngrok-free.app");
+
+    const prefsRaw = fs.readFileSync(cfg.prefsPath, "utf-8");
+    assert.doesNotMatch(prefsRaw, /tok_secret_abc/);
+    const credsRaw = fs.readFileSync(cfg.configPath, "utf-8");
+    assert.match(credsRaw, /tok_secret_abc/);
+
     const cfg2 = new Config({ dataDir: tmpData, port: 0 }, false);
-    assert.equal(cfg2.tunnelProvider, "cloudflare");
+    assert.equal(cfg2.tunnelProvider, "ngrok");
+    assert.equal(cfg2.ngrokAuthToken, "tok_secret_abc");
+    assert.equal(cfg2.ngrokDomain, "my-app.ngrok-free.app");
 
     const tm = new TunnelManager(tmpData);
     const res = await tm.start(3847, "local");

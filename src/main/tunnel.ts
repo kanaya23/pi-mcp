@@ -1,15 +1,22 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { ActiveTunnelProvider, TunnelProvider } from "../shared/types";
 import { TailscaleManager } from "./tailscale";
+
+const execFileAsync = promisify(execFile);
 
 const CLOUDFLARED_WIN_URL =
   "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
 const MIN_CLOUDFLARED_BYTES = 5 * 1024 * 1024;
+const NGROK_WIN_ZIP_URL =
+  "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip";
+const MIN_NGROK_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 8;
 
 const SSH_IGNORED_HOSTS = new Set([
@@ -19,13 +26,53 @@ const SSH_IGNORED_HOSTS = new Set([
   "pinggy.io",
 ]);
 
-export function extractTunnelUrl(text: string, kind: "cloudflare" | "ssh"): string | null {
+export interface NgrokOptions {
+  authToken?: string;
+  domain?: string;
+}
+
+export function extractTunnelUrl(
+  text: string,
+  kind: "cloudflare" | "ssh" | "ngrok",
+  expectedDomain?: string,
+): string | null {
   if (kind === "cloudflare") {
     const matches = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/gi) ?? [];
     for (const raw of matches) {
       const lower = raw.toLowerCase();
       if (lower === "https://api.trycloudflare.com") continue;
       return lower;
+    }
+    return null;
+  }
+  if (kind === "ngrok") {
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) continue;
+      try {
+        const obj = JSON.parse(trimmed) as { msg?: string; url?: string };
+        if (typeof obj.url === "string" && obj.url.startsWith("https://")) {
+          if (obj.msg === "started tunnel" || /ngrok/i.test(obj.url)) {
+            return obj.url.replace(/\/+$/, "").toLowerCase();
+          }
+        }
+      } catch {
+        // ignore partial JSON line
+      }
+    }
+    if (expectedDomain) {
+      const cleanDom = expectedDomain.replace(/^https?:\/\//i, "").split("/")[0].trim().toLowerCase();
+      if (cleanDom) {
+        const escaped = cleanDom.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const m = text.match(new RegExp(`https://${escaped}`, "i"));
+        if (m) return m[0].toLowerCase();
+      }
+    }
+    const matches =
+      text.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ngrok(?:-free)?\.(?:app|dev|io)/gi) ?? [];
+    if (matches.length > 0 && matches[0]) {
+      return matches[0].toLowerCase();
     }
     return null;
   }
@@ -41,6 +88,25 @@ export function extractTunnelUrl(text: string, kind: "cloudflare" | "ssh"): stri
     } catch {
       continue;
     }
+  }
+  return null;
+}
+
+export function detectNgrokFatalError(text: string): string | null {
+  if (/ERR_NGROK_4018/i.test(text) || /authtoken is required|requires a verified account/i.test(text)) {
+    return "ngrok requires a free authtoken. Paste it in Settings -> Tunnel provider -> ngrok, or run `ngrok config add-authtoken <token>`.";
+  }
+  if (/ERR_NGROK_108/i.test(text)) {
+    return "Another ngrok agent session is already running on this account. Stop it or use SSH/Auto.";
+  }
+  if (/ERR_NGROK_3200/i.test(text)) {
+    return "ngrok endpoint error (ERR_NGROK_3200). Check your static domain in Settings.";
+  }
+  if (/ERR_NGROK_105|ERR_NGROK_106|ERR_NGROK_107|authentication failed/i.test(text)) {
+    return "ngrok authentication failed. Verify your authtoken in Settings.";
+  }
+  if (/ERR_NGROK_334/i.test(text)) {
+    return "That ngrok endpoint is already online in another session. Stop it or clear the static domain.";
   }
   return null;
 }
@@ -66,9 +132,10 @@ export function probeTunnelHealth(baseUrl: string, timeoutMs = 8_000): Promise<H
       {
         timeout: timeoutMs,
         headers: {
-          "User-Agent": "Pi-MCP-Mediator/2.1.1",
+          "User-Agent": "Pi-MCP-Mediator/2.2.0",
           Accept: "application/json",
           "Cache-Control": "no-cache",
+          "ngrok-skip-browser-warning": "true",
         },
       },
       (res) => {
@@ -172,6 +239,63 @@ export function findCloudflaredCli(dataDir?: string): string | null {
   return findOnPath(process.platform === "win32" ? ["cloudflared.exe", "cloudflared"] : ["cloudflared"]);
 }
 
+export function findNgrokCli(dataDir?: string): string | null {
+  const candidates: string[] = [];
+  if (process.env.PI_MCP_NGROK_PATH) {
+    candidates.push(process.env.PI_MCP_NGROK_PATH);
+  }
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, "ngrok.exe"));
+  }
+  candidates.push(path.join(path.dirname(process.execPath), "ngrok.exe"));
+  if (dataDir) {
+    candidates.push(path.join(dataDir, "bin", "ngrok.exe"));
+  }
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || "";
+    const programData = process.env.ProgramData || "C:\\ProgramData";
+    if (localAppData) {
+      candidates.push(
+        path.join(localAppData, "Microsoft", "WinGet", "Links", "ngrok.exe"),
+        path.join(localAppData, "ngrok", "ngrok.exe"),
+      );
+    }
+    candidates.push(
+      path.join(process.env.ProgramFiles || "C:\\Program Files", "ngrok", "ngrok.exe"),
+      path.join(programData, "chocolatey", "bin", "ngrok.exe"),
+    );
+  }
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return findOnPath(process.platform === "win32" ? ["ngrok.exe", "ngrok"] : ["ngrok"]);
+}
+
+export function hasLocalNgrokAuthToken(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.NGROK_AUTHTOKEN && env.NGROK_AUTHTOKEN.trim().length > 0) {
+    return true;
+  }
+  const home = env.USERPROFILE || os.homedir();
+  const localAppData = env.LOCALAPPDATA || "";
+  const cfgPaths = [
+    ...(localAppData ? [path.join(localAppData, "ngrok", "ngrok.yml")] : []),
+    path.join(home, ".config", "ngrok", "ngrok.yml"),
+    path.join(home, ".ngrok2", "ngrok.yml"),
+  ];
+  for (const cfg of cfgPaths) {
+    try {
+      if (!fs.existsSync(cfg)) continue;
+      const content = fs.readFileSync(cfg, "utf-8");
+      if (/^\s*authtoken\s*:\s*\S+/m.test(content)) {
+        return true;
+      }
+    } catch {
+      // ignore unreadable config
+    }
+  }
+  return false;
+}
+
 export function findSshCli(): string | null {
   if (process.platform === "win32") {
     const sysRoot = process.env.SystemRoot || "C:\\Windows";
@@ -184,6 +308,7 @@ export function findSshCli(): string | null {
 function downloadFileWithRedirects(
   url: string,
   destPath: string,
+  label: string,
   onProgress?: (note: string) => void,
   redirectsLeft = MAX_REDIRECTS,
 ): Promise<void> {
@@ -194,7 +319,7 @@ function downloadFileWithRedirects(
       parsed,
       {
         headers: {
-          "User-Agent": "Pi-MCP-Mediator/2.1.1",
+          "User-Agent": "Pi-MCP-Mediator/2.2.0",
           Accept: "*/*",
         },
         timeout: 30_000,
@@ -204,16 +329,16 @@ function downloadFileWithRedirects(
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
           if (redirectsLeft <= 0) {
-            reject(new Error("Too many redirects while downloading cloudflared."));
+            reject(new Error(`Too many redirects while downloading ${label}.`));
             return;
           }
           const nextUrl = new URL(res.headers.location, url).toString();
-          downloadFileWithRedirects(nextUrl, destPath, onProgress, redirectsLeft - 1).then(resolve, reject);
+          downloadFileWithRedirects(nextUrl, destPath, label, onProgress, redirectsLeft - 1).then(resolve, reject);
           return;
         }
         if (status !== 200) {
           res.resume();
-          reject(new Error(`cloudflared download failed with HTTP ${status}`));
+          reject(new Error(`${label} download failed with HTTP ${status}`));
           return;
         }
 
@@ -230,13 +355,13 @@ function downloadFileWithRedirects(
             const pct = Math.floor((received / totalBytes) * 100);
             if (pct - lastPct >= 10 || pct === 100) {
               lastPct = pct;
-              onProgress(`Downloading cloudflared (${pct}%)...`);
+              onProgress(`Downloading ${label} (${pct}%)...`);
             }
           } else {
             const mb = received / (1024 * 1024);
             if (mb - lastMb >= 5) {
               lastMb = mb;
-              onProgress(`Downloading cloudflared (${mb.toFixed(1)} MB)...`);
+              onProgress(`Downloading ${label} (${mb.toFixed(1)} MB)...`);
             }
           }
         });
@@ -260,7 +385,7 @@ function downloadFileWithRedirects(
     );
 
     req.on("timeout", () => {
-      req.destroy(new Error("Timed out downloading cloudflared."));
+      req.destroy(new Error(`Timed out downloading ${label}.`));
     });
     req.on("error", reject);
   });
@@ -283,7 +408,7 @@ export async function ensureCloudflaredCli(
 
   onProgress?.("Downloading portable cloudflared...");
   try {
-    await downloadFileWithRedirects(CLOUDFLARED_WIN_URL, tmpPath, onProgress);
+    await downloadFileWithRedirects(CLOUDFLARED_WIN_URL, tmpPath, "cloudflared", onProgress);
     const stat = fs.statSync(tmpPath);
     if (stat.size < MIN_CLOUDFLARED_BYTES) {
       throw new Error(`Downloaded cloudflared binary looks incomplete (${stat.size} bytes).`);
@@ -297,6 +422,70 @@ export async function ensureCloudflaredCli(
       // ignore cleanup error
     }
     throw err;
+  }
+}
+
+export async function ensureNgrokCli(
+  dataDir: string,
+  onProgress?: (note: string) => void,
+): Promise<string> {
+  const existing = findNgrokCli(dataDir);
+  if (existing) return existing;
+  if (process.platform !== "win32") {
+    throw new Error("ngrok is not installed on PATH.");
+  }
+
+  const binDir = path.join(dataDir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const targetPath = path.join(binDir, "ngrok.exe");
+  const tmpZip = path.join(binDir, `ngrok.${process.pid}.${Date.now()}.zip`);
+
+  onProgress?.("Downloading portable ngrok...");
+  try {
+    await downloadFileWithRedirects(NGROK_WIN_ZIP_URL, tmpZip, "ngrok", onProgress);
+    onProgress?.("Extracting portable ngrok...");
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const tarExe = path.join(sysRoot, "System32", "tar.exe");
+    let extracted = false;
+    if (fs.existsSync(tarExe)) {
+      try {
+        await execFileAsync(tarExe, ["-xf", tmpZip, "-C", binDir], {
+          windowsHide: true,
+          timeout: 30_000,
+        });
+        extracted = fs.existsSync(targetPath);
+      } catch {
+        extracted = false;
+      }
+    }
+    if (!extracted) {
+      const psExe = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const esc = (p: string) => p.replace(/'/g, "''");
+      await execFileAsync(
+        fs.existsSync(psExe) ? psExe : "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `Expand-Archive -LiteralPath '${esc(tmpZip)}' -DestinationPath '${esc(binDir)}' -Force`,
+        ],
+        { windowsHide: true, timeout: 45_000 },
+      );
+    }
+    if (!fs.existsSync(targetPath)) {
+      throw new Error("ngrok.exe was not found inside the downloaded archive.");
+    }
+    const stat = fs.statSync(targetPath);
+    if (stat.size < MIN_NGROK_BYTES) {
+      throw new Error(`Extracted ngrok binary looks incomplete (${stat.size} bytes).`);
+    }
+    return targetPath;
+  } finally {
+    try {
+      if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip);
+    } catch {
+      // ignore cleanup error
+    }
   }
 }
 
@@ -376,12 +565,13 @@ export class TunnelManager {
   private _spawnAndWaitForUrl(
     exe: string,
     args: string[],
-    kind: "cloudflare" | "ssh",
+    kind: "cloudflare" | "ssh" | "ngrok",
     label: string,
     timeoutMs: number,
     requireRegisteredLine: boolean,
     onProgress?: (note: string) => void,
     onExit?: (code: number | null) => void,
+    opts?: { env?: NodeJS.ProcessEnv; expectedDomain?: string },
   ): Promise<{ publicUrl: string; child: ChildProcess }> {
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -392,6 +582,7 @@ export class TunnelManager {
       // Keep stdin piped for SSH tunnels so pinggy-443 / localhost.run do not exit on EOF
       const child = spawn(exe, args, {
         windowsHide: true,
+        env: opts?.env ?? process.env,
         stdio: kind === "ssh" ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
       });
       this.activeChild = child;
@@ -417,11 +608,23 @@ export class TunnelManager {
 
       const inspect = (chunk: Buffer) => {
         const text = chunk.toString("utf-8");
-        outputTail = (outputTail + text).slice(-8000);
+        outputTail = (outputTail + text).slice(-12000);
         if (settled) return;
 
+        if (kind === "ngrok") {
+          const fatalMsg = detectNgrokFatalError(outputTail);
+          if (fatalMsg) {
+            settled = true;
+            clearTimeout(timer);
+            if (this.activeChild === child) this.activeChild = null;
+            terminateChild(child);
+            reject(new Error(fatalMsg));
+            return;
+          }
+        }
+
         if (!foundUrl) {
-          const url = extractTunnelUrl(outputTail, kind);
+          const url = extractTunnelUrl(outputTail, kind, opts?.expectedDomain);
           if (url) {
             foundUrl = url;
             if (!registered) {
@@ -451,6 +654,13 @@ export class TunnelManager {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          if (kind === "ngrok") {
+            const fatalMsg = detectNgrokFatalError(outputTail);
+            if (fatalMsg) {
+              reject(new Error(fatalMsg));
+              return;
+            }
+          }
           const snippet = outputTail.replace(/\s+/g, " ").trim().slice(-240);
           reject(new Error(`${label} exited early (code ${code ?? "null"})${snippet ? `: ${snippet}` : ""}`));
           return;
@@ -458,6 +668,55 @@ export class TunnelManager {
         onExit?.(code);
       });
     });
+  }
+
+  private async _startNgrok(
+    localPort: number,
+    ngrokOpts?: NgrokOptions,
+    onProgress?: (note: string) => void,
+    onUnexpectedExit?: (code: number | null) => void,
+  ): Promise<TunnelStartResult> {
+    const exe = await ensureNgrokCli(this.dataDir, onProgress);
+    const domain = (ngrokOpts?.domain ?? "")
+      .replace(/^https?:\/\//i, "")
+      .split("/")[0]
+      .trim();
+    const args = ["http", `http://127.0.0.1:${localPort}`, "--log=stdout", "--log-format=json"];
+    if (domain) {
+      args.push(`--domain=${domain}`);
+    }
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    if (ngrokOpts?.authToken && ngrokOpts.authToken.trim()) {
+      childEnv.NGROK_AUTHTOKEN = ngrokOpts.authToken.trim();
+    }
+
+    onProgress?.(domain ? `Connecting ngrok (${domain})...` : "Connecting ngrok tunnel...");
+    const { publicUrl, child } = await this._spawnAndWaitForUrl(
+      exe,
+      args,
+      "ngrok",
+      "ngrok",
+      20_000,
+      false,
+      onProgress,
+      onUnexpectedExit,
+      { env: childEnv, expectedDomain: domain },
+    );
+    try {
+      await this._waitForHealthyTunnel(
+        publicUrl,
+        "ngrok",
+        15_000,
+        onProgress,
+        () => this.activeChild === child && child.exitCode === null,
+      );
+    } catch (err) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw err;
+    }
+    this.activeProvider = "ngrok";
+    return { publicUrl, activeProvider: "ngrok" };
   }
 
   private async _startCloudflare(
@@ -632,6 +891,7 @@ export class TunnelManager {
     provider: TunnelProvider,
     onProgress?: (note: string) => void,
     onUnexpectedExit?: (provider: ActiveTunnelProvider, code: number | null) => void,
+    ngrokOpts?: NgrokOptions,
   ): Promise<TunnelStartResult> {
     await this.stop();
 
@@ -642,6 +902,9 @@ export class TunnelManager {
     if (provider === "tailscale") {
       return this._startTailscale(localPort, onProgress);
     }
+    if (provider === "ngrok") {
+      return this._startNgrok(localPort, ngrokOpts, onProgress, (code) => onUnexpectedExit?.("ngrok", code));
+    }
     if (provider === "cloudflare") {
       return this._startCloudflare(localPort, onProgress, (code) => onUnexpectedExit?.("cloudflare", code));
     }
@@ -649,13 +912,22 @@ export class TunnelManager {
       return this._startSsh(localPort, onProgress, (code) => onUnexpectedExit?.("ssh", code));
     }
 
-    // auto: Tailscale (if signed in) -> Cloudflare (only if TCP 7844 reachable) -> SSH (pinggy:443 -> localhost.run)
+    // auto: Tailscale (if signed in) -> ngrok (if authtoken configured) -> Cloudflare (if TCP 7844 reachable) -> SSH (pinggy:443 -> localhost.run)
     const errors: string[] = [];
     if (await this.tailscale.hasActiveLogin()) {
       try {
         return await this._startTailscale(localPort, onProgress);
       } catch (err) {
         errors.push(`Tailscale: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const hasNgrokToken = Boolean(ngrokOpts?.authToken?.trim()) || hasLocalNgrokAuthToken();
+    if (hasNgrokToken) {
+      try {
+        return await this._startNgrok(localPort, ngrokOpts, onProgress, (code) => onUnexpectedExit?.("ngrok", code));
+      } catch (err) {
+        errors.push(`ngrok: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 

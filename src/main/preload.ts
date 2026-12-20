@@ -29,6 +29,8 @@ const api: PiMcpApi = {
     ipcRenderer.invoke("pi:setAutoStartFunnel", autoStart) as Promise<MediatorState>,
   setTunnelProvider: (provider: TunnelProvider) =>
     ipcRenderer.invoke("pi:setTunnelProvider", provider) as Promise<MediatorState>,
+  setNgrokConfig: (authToken: string, domain: string) =>
+    ipcRenderer.invoke("pi:setNgrokConfig", authToken, domain) as Promise<MediatorState>,
   setTheme: (theme: ThemeMode) => ipcRenderer.invoke("pi:setTheme", theme) as Promise<MediatorState>,
   startFunnel: () => ipcRenderer.invoke("pi:startFunnel") as Promise<MediatorState>,
   stopFunnel: () => ipcRenderer.invoke("pi:stopFunnel") as Promise<MediatorState>,

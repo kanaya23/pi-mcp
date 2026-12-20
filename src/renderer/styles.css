@@ -1151,10 +1151,14 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   color: var(--md-on-primary-container);
 }
 
+.provider-pills {
+  flex-wrap: wrap;
+}
+
 .provider-pill {
   border: none;
   background: transparent;
-  padding: 6px 11px;
+  padding: 6px 10px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -1164,6 +1168,46 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 .provider-pill.active {
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
+}
+
+.ngrok-settings-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--md-surface-container);
+  border: 1px solid var(--md-outline-variant);
+}
+
+.ngrok-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ngrok-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ngrok-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+}
+
+.ngrok-input:focus {
+  outline: 2px solid var(--md-primary);
+  outline-offset: -1px;
 }
 
 .live-url-bar {

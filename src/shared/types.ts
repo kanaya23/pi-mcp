@@ -1,8 +1,8 @@
 export type SecurityMode = "turbo" | "turbo-guarded" | "request-review";
 export type ThemeMode = "system" | "light" | "dark";
 export type TunnelState = "stopped" | "starting" | "live" | "stopping" | "error";
-export type TunnelProvider = "auto" | "cloudflare" | "ssh" | "tailscale" | "local";
-export type ActiveTunnelProvider = "cloudflare" | "ssh" | "tailscale" | "local" | "";
+export type TunnelProvider = "auto" | "ngrok" | "cloudflare" | "ssh" | "tailscale" | "local";
+export type ActiveTunnelProvider = "ngrok" | "cloudflare" | "ssh" | "tailscale" | "local" | "";
 export type SkillSource = "workspace" | "personal" | "plugin" | "global";
 
 export interface SkillSummary {
@@ -100,6 +100,9 @@ export interface MediatorState {
   tunnelStatusNote: string;
   tunnelError: string;
   publicUrl: string;
+  ngrokAuthToken: string;
+  ngrokDomain: string;
+  ngrokHasLocalConfig: boolean;
   workspaceEpoch: number;
   sessionEstablished: boolean;
   logsDir: string;
@@ -126,6 +129,7 @@ export interface PiMcpApi {
   setIncludeGlobalAgentsSkills(include: boolean): Promise<MediatorState>;
   setAutoStartFunnel(autoStart: boolean): Promise<MediatorState>;
   setTunnelProvider(provider: TunnelProvider): Promise<MediatorState>;
+  setNgrokConfig(authToken: string, domain: string): Promise<MediatorState>;
   setTheme(theme: ThemeMode): Promise<MediatorState>;
   startFunnel(): Promise<MediatorState>;
   stopFunnel(): Promise<MediatorState>;

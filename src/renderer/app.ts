@@ -68,6 +68,7 @@ const el = {
   settingsBtn: document.getElementById("settings-btn") as HTMLButtonElement,
   errorBanner: document.getElementById("error-banner") as HTMLDivElement,
   errorBannerText: document.getElementById("error-banner-text") as HTMLSpanElement,
+  errorNgrokBtn: document.getElementById("error-ngrok-btn") as HTMLButtonElement,
   errorSshBtn: document.getElementById("error-ssh-btn") as HTMLButtonElement,
   errorRetryBtn: document.getElementById("error-retry-btn") as HTMLButtonElement,
   liveUrlBar: document.getElementById("live-url-bar") as HTMLDivElement,
@@ -103,6 +104,11 @@ const el = {
   rearmEstablishBtn: document.getElementById("rearm-establish-btn") as HTMLButtonElement,
   optGlobalSkills: document.getElementById("opt-global-skills") as HTMLInputElement,
   optAutoFunnel: document.getElementById("opt-auto-funnel") as HTMLInputElement,
+  ngrokSettingsBox: document.getElementById("ngrok-settings-box") as HTMLDivElement,
+  ngrokLocalBadge: document.getElementById("ngrok-local-badge") as HTMLSpanElement,
+  ngrokTokenInput: document.getElementById("ngrok-token-input") as HTMLInputElement,
+  ngrokDomainInput: document.getElementById("ngrok-domain-input") as HTMLInputElement,
+  ngrokSaveBtn: document.getElementById("ngrok-save-btn") as HTMLButtonElement,
   optRememberBoundary: document.getElementById("opt-remember-boundary") as HTMLInputElement,
   quitAppBtn: document.getElementById("quit-app-btn") as HTMLButtonElement,
   connUrl: document.getElementById("conn-url") as HTMLElement,
@@ -706,6 +712,7 @@ function renderInstructions(state: MediatorState): void {
 }
 
 function formatProviderLabel(p: string): string {
+  if (p === "ngrok") return "ngrok";
   if (p === "cloudflare") return "Cloudflare";
   if (p === "ssh") return "SSH";
   if (p === "tailscale") return "Tailscale";
@@ -740,6 +747,19 @@ function renderSettingsValues(state: MediatorState): void {
   document.querySelectorAll<HTMLButtonElement>(".provider-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.provider === state.tunnelProvider);
   });
+
+  const showNgrokBox =
+    state.tunnelProvider === "ngrok" ||
+    Boolean(state.ngrokAuthToken) ||
+    Boolean(state.ngrokDomain);
+  el.ngrokSettingsBox.hidden = !showNgrokBox;
+  el.ngrokLocalBadge.hidden = !state.ngrokHasLocalConfig;
+  if (document.activeElement !== el.ngrokTokenInput) {
+    el.ngrokTokenInput.value = state.ngrokAuthToken;
+  }
+  if (document.activeElement !== el.ngrokDomainInput) {
+    el.ngrokDomainInput.value = state.ngrokDomain;
+  }
 
   document.querySelectorAll<HTMLButtonElement>(".theme-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.theme === state.theme);
@@ -781,9 +801,14 @@ function render(state: MediatorState): void {
   if (state.tunnelState === "error" && state.tunnelError) {
     el.errorBanner.hidden = false;
     el.errorBannerText.textContent = state.tunnelError;
+    const canOfferNgrok =
+      state.tunnelProvider !== "ngrok" &&
+      (Boolean(state.ngrokAuthToken) || state.ngrokHasLocalConfig);
+    el.errorNgrokBtn.hidden = !canOfferNgrok;
     el.errorSshBtn.hidden = state.tunnelProvider === "ssh";
   } else {
     el.errorBanner.hidden = true;
+    el.errorNgrokBtn.hidden = true;
     el.errorSshBtn.hidden = true;
   }
 
@@ -905,6 +930,11 @@ el.funnelBtn.addEventListener("click", async () => {
   } else {
     render(await window.piMcp.startFunnel());
   }
+});
+
+el.errorNgrokBtn.addEventListener("click", async () => {
+  await window.piMcp.setTunnelProvider("ngrok");
+  render(await window.piMcp.startFunnel());
 });
 
 el.errorSshBtn.addEventListener("click", async () => {
@@ -1042,6 +1072,17 @@ el.optAutoFunnel.addEventListener("change", async () => {
 
 el.optRememberBoundary.addEventListener("change", async () => {
   render(await window.piMcp.setRememberWorkspaceBoundary(el.optRememberBoundary.checked));
+});
+
+el.ngrokSaveBtn.addEventListener("click", async () => {
+  const token = el.ngrokTokenInput.value.trim();
+  const domain = el.ngrokDomainInput.value.trim();
+  const next = await window.piMcp.setNgrokConfig(token, domain);
+  render(next);
+  flashButtonLabel(el.ngrokSaveBtn, "Saved");
+  if (next.tunnelProvider === "ngrok" && next.tunnelState !== "live") {
+    render(await window.piMcp.startFunnel());
+  }
 });
 
 document.querySelectorAll<HTMLButtonElement>(".provider-pill").forEach((btn) => {
