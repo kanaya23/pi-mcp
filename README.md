@@ -9,15 +9,16 @@ Built to work out of the box on **restricted work or university laptops** — **
 1. Download **`Pi-MCP.exe`** from the [Releases](../../releases/latest) page.
 2. Double-click `Pi-MCP.exe`. It runs as a standard user (`asInvoker`, no UAC prompt) and stores preferences in `%USERPROFILE%\.pi-mcp\`.
 3. By default, **Tunnel provider = Auto** automatically connects a public HTTPS endpoint:
-   - **Tailscale Funnel** — used first if Tailscale is installed and already signed in.
-   - **Cloudflare Quick Tunnel** (`--protocol http2` over TCP 443) — used automatically when Tailscale is absent. Downloads the portable `cloudflared.exe` into `%USERPROFILE%\.pi-mcp\bin\` once (or place `cloudflared.exe` right next to `Pi-MCP.exe` for offline USB use). No account or admin rights needed.
-   - **SSH Tunnel (`localhost.run`)** — automatic fallback using Windows built-in `OpenSSH\ssh.exe` if Cloudflare is blocked or unreachable. Zero download required.
-   - **Local** — localhost only (`http://127.0.0.1:3847/mcp`).
+   - **Tailscale Funnel** - used first if Tailscale is installed and already signed in.
+   - **ngrok** - used automatically if an authtoken is saved in Settings, `NGROK_AUTHTOKEN` is set, or a local `ngrok.yml` is detected. Downloads portable `ngrok.exe` into `%USERPROFILE%\.pi-mcp\bin\` once (or drop `ngrok.exe` next to `Pi-MCP.exe` for offline USB use). Supports optional free static domains (`name.ngrok-free.app`) via `--domain=` and sends `ngrok-skip-browser-warning: true` on health probes.
+   - **Cloudflare Quick Tunnel** (`--protocol http2 --edge-ip-version 4`) - used automatically after a fast 2.5s TCP `7844` reachability pre-check. Downloads portable `cloudflared.exe` into `%USERPROFILE%\.pi-mcp\bin\` once (or place `cloudflared.exe` next to `Pi-MCP.exe`).
+   - **SSH Tunnel (`pinggy:443` / `localhost.run`)** - automatic fallback using Windows built-in `OpenSSH\ssh.exe` with zero downloads if port `7844` is blocked or Cloudflare fails.
+   - **Local** - localhost only (`http://127.0.0.1:3847/mcp`).
 4. Copy the live `https://.../mcp` URL shown right under the top bar (and OAuth credentials inside **Settings**), then paste into Gemini / Claude / ChatGPT.
 
 ## Features
 
-- **Zero-Admin Multi-Backend Tunnels**: Switch between `Auto`, `Cloudflare`, `SSH`, `Tailscale`, and `Local` anytime in Settings.
+- **Zero-Admin Multi-Backend Tunnels**: Switch between `Auto`, `ngrok`, `Cloudflare`, `SSH`, `Tailscale`, and `Local` anytime in Settings. Includes 1-click error-banner fallbacks (`Use ngrok`, `Use SSH (443)`).
 - **Security Posture Switcher**:
   - **Turbo**: Auto-runs all tool calls without confirmation.
   - **Turbo Guarded** (default): Auto-runs safe reads, searches, and routine workspace edits/commands. Pauses for Approve/Deny on destructive commands (`rm -rf`, `Remove-Item -Recurse`, `git reset --hard`, `git push --force`, registry mutations, `format D:`, elevated UAC calls) and out-of-workspace writes (with session-scoped **Allow folder** grants).

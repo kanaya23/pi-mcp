@@ -56,6 +56,7 @@
 
     <div id="error-banner" class="error-banner" role="alert" hidden>
       <span id="error-banner-text"></span>
+      <button id="error-ngrok-btn" class="tonal-btn" type="button" hidden>Use ngrok</button>
       <button id="error-ssh-btn" class="tonal-btn" type="button" hidden>Use SSH (443)</button>
       <button id="error-retry-btn" class="text-btn" type="button">Retry</button>
     </div>
@@ -233,12 +234,39 @@
 
         <div class="theme-row">
           <span class="field-label">Tunnel provider</span>
-          <div class="theme-pills" role="radiogroup" aria-label="Tunnel provider">
+          <div class="theme-pills provider-pills" role="radiogroup" aria-label="Tunnel provider">
             <button class="provider-pill" type="button" data-provider="auto">Auto</button>
+            <button class="provider-pill" type="button" data-provider="ngrok">ngrok</button>
             <button class="provider-pill" type="button" data-provider="cloudflare">Cloudflare</button>
             <button class="provider-pill" type="button" data-provider="ssh">SSH</button>
             <button class="provider-pill" type="button" data-provider="tailscale">Tailscale</button>
             <button class="provider-pill" type="button" data-provider="local">Local</button>
+          </div>
+        </div>
+
+        <div id="ngrok-settings-box" class="ngrok-settings-box" hidden>
+          <div class="ngrok-head">
+            <span class="field-label">ngrok Settings</span>
+            <span id="ngrok-local-badge" class="field-label-tag" hidden>Local ngrok.yml detected</span>
+          </div>
+          <input
+            id="ngrok-token-input"
+            class="ngrok-input"
+            type="password"
+            autocomplete="off"
+            placeholder="Authtoken (optional if ngrok.yml configured)"
+            aria-label="ngrok authtoken"
+          />
+          <div class="ngrok-row">
+            <input
+              id="ngrok-domain-input"
+              class="ngrok-input"
+              type="text"
+              autocomplete="off"
+              placeholder="Static domain (optional, e.g. name.ngrok-free.app)"
+              aria-label="ngrok static domain"
+            />
+            <button id="ngrok-save-btn" class="tonal-btn" type="button">Save &amp; Connect</button>
           </div>
         </div>
 

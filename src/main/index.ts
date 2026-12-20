@@ -27,7 +27,7 @@ import { FlightRecorder } from "./flight_recorder";
 import { ApprovalManager } from "./security";
 import { PiMCPServer } from "./server";
 import { SkillRegistry } from "./skills";
-import { TunnelManager } from "./tunnel";
+import { hasLocalNgrokAuthToken, TunnelManager } from "./tunnel";
 
 const NO_FUNNEL = process.argv.includes("--no-funnel");
 
@@ -91,6 +91,9 @@ function buildState(): MediatorState {
     tunnelStatusNote,
     tunnelError,
     publicUrl: config.publicUrl,
+    ngrokAuthToken: config.ngrokAuthToken,
+    ngrokDomain: config.ngrokDomain,
+    ngrokHasLocalConfig: hasLocalNgrokAuthToken(),
     workspaceEpoch: mcpServer.workspaceEpoch,
     sessionEstablished: mcpServer.sessionEstablished,
     logsDir: recorder.logsDir,
@@ -192,6 +195,7 @@ async function startFunnelFlow(): Promise<MediatorState> {
         tunnelError = `${prov} tunnel closed unexpectedly (code ${code ?? "null"}). Click Retry to reconnect.`;
         emitState();
       },
+      { authToken: config.ngrokAuthToken, domain: config.ngrokDomain },
     );
     config.publicUrl = res.publicUrl;
     activeTunnelProvider = res.activeProvider;
@@ -289,6 +293,11 @@ function updateTrayMenu(): void {
       },
     },
   ]);
+  tray.setToolTip(
+    tunnelState === "live" && config.publicUrl
+      ? `Pi-MCP Live (${activeTunnelProvider || "tunnel"}): ${config.publicUrl}`
+      : "Pi-MCP Mediator",
+  );
   tray.setContextMenu(menu);
 }
 
@@ -428,7 +437,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("pi:setTunnelProvider", async (_e, provider: TunnelProvider) => {
-    const valid: TunnelProvider[] = ["auto", "cloudflare", "ssh", "tailscale", "local"];
+    const valid: TunnelProvider[] = ["auto", "ngrok", "cloudflare", "ssh", "tailscale", "local"];
     const next: TunnelProvider = valid.includes(provider) ? provider : "auto";
     const changed = next !== config.tunnelProvider;
     config.setTunnelProvider(next);
@@ -437,6 +446,16 @@ function registerIpcHandlers(): void {
       if (next !== "local") {
         void startFunnelFlow();
       }
+    }
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setNgrokConfig", async (_e, authToken: string, domain: string) => {
+    config.setNgrokConfig(String(authToken ?? ""), String(domain ?? ""));
+    if (tunnelState === "live" && activeTunnelProvider === "ngrok") {
+      await stopFunnelFlow();
+      void startFunnelFlow();
     }
     emitState();
     return buildState();

@@ -1,8 +1,9 @@
 {
   "name": "pi-mcp-mediator",
   "productName": "Pi-MCP",
-  "version": "2.1.2",
-  "description": "Portable Windows Electron Mediator for Pi-MCP with zero-admin Cloudflare/SSH tunnels, optional Tailscale Funnel, security modes, and CLI skill parity.",
+  "version": "2.2.0",
+  "author": "kanaya23",
+  "description": "Portable Windows Electron Mediator for Pi-MCP with zero-admin ngrok/Cloudflare/SSH tunnels, optional Tailscale Funnel, security modes, and CLI skill parity.",
   "main": "out/main/index.js",
   "scripts": {
     "build:main": "tsc -p tsconfig.json",
@@ -16,6 +17,8 @@
   "keywords": [
     "mcp",
     "electron",
+    "ngrok",
+    "cloudflare",
     "tailscale",
     "antigravity",
     "gemini"

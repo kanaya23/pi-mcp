@@ -17,6 +17,8 @@ export interface MediatorConfigOptions {
   includeGlobalAgentsSkills?: boolean;
   autoStartFunnel?: boolean;
   tunnelProvider?: TunnelProvider;
+  ngrokAuthToken?: string;
+  ngrokDomain?: string;
   theme?: ThemeMode;
 }
 
@@ -25,6 +27,7 @@ interface StoredCredentials {
   client_secret?: string;
   admin_password?: string;
   bearer_token?: string;
+  ngrok_auth_token?: string;
 }
 
 interface StoredPrefs {
@@ -40,7 +43,18 @@ interface StoredPrefs {
   includeGlobalAgentsSkills?: boolean;
   autoStartFunnel?: boolean;
   tunnelProvider?: TunnelProvider;
+  ngrokDomain?: string;
   theme?: ThemeMode;
+}
+
+function sanitizeDomain(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .replace(/^https?:\/\//i, "")
+    .split("/")[0]
+    .trim()
+    .toLowerCase();
 }
 
 function normPathKey(p: string): string {
@@ -100,6 +114,8 @@ export class Config {
   public clientSecret = "";
   public adminPassword = "";
   public bearerToken = "";
+  public ngrokAuthToken = "";
+  public ngrokDomain = "";
 
   private readonly _persistPrefs: boolean;
 
@@ -124,9 +140,10 @@ export class Config {
     this.includeGlobalAgentsSkills =
       opts.includeGlobalAgentsSkills ?? prefs.includeGlobalAgentsSkills ?? false;
     this.autoStartFunnel = opts.autoStartFunnel ?? prefs.autoStartFunnel ?? true;
-    const validProviders: TunnelProvider[] = ["auto", "cloudflare", "ssh", "tailscale", "local"];
+    const validProviders: TunnelProvider[] = ["auto", "ngrok", "cloudflare", "ssh", "tailscale", "local"];
     const candidateProvider = opts.tunnelProvider ?? prefs.tunnelProvider ?? "auto";
     this.tunnelProvider = validProviders.includes(candidateProvider) ? candidateProvider : "auto";
+    this.ngrokDomain = sanitizeDomain(opts.ngrokDomain ?? process.env.NGROK_DOMAIN ?? prefs.ngrokDomain ?? "");
     this.theme = opts.theme ?? prefs.theme ?? "system";
     this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
     this.workspaceBoundaries =
@@ -153,7 +170,7 @@ export class Config {
     const existingRecent = Array.isArray(prefs.recentWorkspaces) ? prefs.recentWorkspaces : [];
     this.recentWorkspaces = this._orderWorkspaces([this.rootDir, ...this.pinnedWorkspaces, ...existingRecent]);
 
-    this._loadOrInitCredentials();
+    this._loadOrInitCredentials(opts.ngrokAuthToken);
     if (this._persistPrefs) {
       this._savePrefs();
     }
@@ -242,12 +259,24 @@ export class Config {
       includeGlobalAgentsSkills: this.includeGlobalAgentsSkills,
       autoStartFunnel: this.autoStartFunnel,
       tunnelProvider: this.tunnelProvider,
+      ngrokDomain: this.ngrokDomain,
       theme: this.theme,
     };
     atomicWriteJson(this.prefsPath, payload);
   }
 
-  private _loadOrInitCredentials(): void {
+  private _saveCredentials(): void {
+    const newData: StoredCredentials = {
+      client_id: this.clientId,
+      client_secret: this.clientSecret,
+      admin_password: this.adminPassword,
+      bearer_token: this.bearerToken,
+      ...(this.ngrokAuthToken ? { ngrok_auth_token: this.ngrokAuthToken } : {}),
+    };
+    atomicWriteJson(this.configPath, newData);
+  }
+
+  private _loadOrInitCredentials(overrideNgrokToken?: string): void {
     let saved: StoredCredentials = {};
     if (fs.existsSync(this.configPath)) {
       try {
@@ -273,21 +302,19 @@ export class Config {
       process.env.PI_MCP_BEARER_TOKEN ||
       saved.bearer_token ||
       tokenUrlSafe(32);
-
-    const newData = {
-      client_id: this.clientId,
-      client_secret: this.clientSecret,
-      admin_password: this.adminPassword,
-      bearer_token: this.bearerToken,
-    };
+    this.ngrokAuthToken = (
+      overrideNgrokToken ??
+      (process.env.NGROK_AUTHTOKEN || saved.ngrok_auth_token || "")
+    ).trim();
 
     if (
-      saved.client_id !== newData.client_id ||
-      saved.client_secret !== newData.client_secret ||
-      saved.admin_password !== newData.admin_password ||
-      saved.bearer_token !== newData.bearer_token
+      saved.client_id !== this.clientId ||
+      saved.client_secret !== this.clientSecret ||
+      saved.admin_password !== this.adminPassword ||
+      saved.bearer_token !== this.bearerToken ||
+      (saved.ngrok_auth_token || "") !== this.ngrokAuthToken
     ) {
-      atomicWriteJson(this.configPath, newData);
+      this._saveCredentials();
     }
   }
 
@@ -420,6 +447,13 @@ export class Config {
 
   public setTunnelProvider(provider: TunnelProvider): void {
     this.tunnelProvider = provider;
+    this._savePrefs();
+  }
+
+  public setNgrokConfig(authToken: string, domain: string): void {
+    this.ngrokAuthToken = authToken.trim();
+    this.ngrokDomain = sanitizeDomain(domain);
+    this._saveCredentials();
     this._savePrefs();
   }
 
