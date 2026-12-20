@@ -8,6 +8,7 @@ import type {
   SecurityMode,
   SkillSummary,
   ThemeMode,
+  TunnelProvider,
 } from "../shared/types.js";
 
 declare global {
@@ -68,6 +69,10 @@ const el = {
   errorBanner: document.getElementById("error-banner") as HTMLDivElement,
   errorBannerText: document.getElementById("error-banner-text") as HTMLSpanElement,
   errorRetryBtn: document.getElementById("error-retry-btn") as HTMLButtonElement,
+  liveUrlBar: document.getElementById("live-url-bar") as HTMLDivElement,
+  liveUrlProvider: document.getElementById("live-url-provider") as HTMLSpanElement,
+  liveUrlText: document.getElementById("live-url-text") as HTMLElement,
+  liveUrlCopyBtn: document.getElementById("live-url-copy-btn") as HTMLButtonElement,
   securitySummary: document.getElementById("security-summary") as HTMLParagraphElement,
   approvalSection: document.getElementById("approval-section") as HTMLElement,
   tasksStrip: document.getElementById("tasks-strip") as HTMLElement,
@@ -100,6 +105,7 @@ const el = {
   optRememberBoundary: document.getElementById("opt-remember-boundary") as HTMLInputElement,
   quitAppBtn: document.getElementById("quit-app-btn") as HTMLButtonElement,
   connUrl: document.getElementById("conn-url") as HTMLElement,
+  connProviderLabel: document.getElementById("conn-provider-label") as HTMLSpanElement,
   connClientId: document.getElementById("conn-client-id") as HTMLElement,
   connClientSecret: document.getElementById("conn-client-secret") as HTMLElement,
   connAdminPw: document.getElementById("conn-admin-pw") as HTMLElement,
@@ -698,9 +704,20 @@ function renderInstructions(state: MediatorState): void {
   }
 }
 
+function formatProviderLabel(p: string): string {
+  if (p === "cloudflare") return "Cloudflare";
+  if (p === "ssh") return "SSH";
+  if (p === "tailscale") return "Tailscale";
+  if (p === "local") return "Local";
+  if (p === "auto") return "Auto";
+  return "";
+}
+
 function renderSettingsValues(state: MediatorState): void {
   el.connUrl.textContent = state.connection.mcpUrl;
   el.connUrl.dataset.rawValue = state.connection.mcpUrl;
+  const provLabel = formatProviderLabel(state.activeTunnelProvider);
+  el.connProviderLabel.textContent = provLabel ? `(${provLabel})` : "";
 
   el.connClientId.textContent = maskSecret(state.connection.clientId);
   el.connClientId.dataset.rawValue = state.connection.clientId;
@@ -719,6 +736,10 @@ function renderSettingsValues(state: MediatorState): void {
   el.optAutoFunnel.checked = state.autoStartFunnel;
   el.optRememberBoundary.checked = state.rememberWorkspaceBoundary;
 
+  document.querySelectorAll<HTMLButtonElement>(".provider-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.provider === state.tunnelProvider);
+  });
+
   document.querySelectorAll<HTMLButtonElement>(".theme-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.theme === state.theme);
   });
@@ -736,17 +757,24 @@ function render(state: MediatorState): void {
   el.boundaryBtn.classList.toggle("active-warn", state.unrestricted);
 
   const isTransitioning = state.tunnelState === "starting" || state.tunnelState === "stopping";
-  el.funnelBtn.disabled = isTransitioning;
+  el.funnelBtn.disabled = isTransitioning || state.tunnelProvider === "local";
   el.funnelSpinner.hidden = !isTransitioning;
   el.funnelBtn.classList.toggle("is-live", state.tunnelState === "live");
   if (state.tunnelState === "starting") {
     el.funnelBtnLabel.textContent = "Starting...";
+    el.funnelBtn.title = state.tunnelStatusNote || "Starting public tunnel...";
   } else if (state.tunnelState === "stopping") {
     el.funnelBtnLabel.textContent = "Stopping...";
+    el.funnelBtn.title = "Stopping tunnel...";
   } else if (state.tunnelState === "live") {
-    el.funnelBtnLabel.textContent = "Stop Funnel";
+    el.funnelBtnLabel.textContent = "Stop Tunnel";
+    el.funnelBtn.title = `Live via ${formatProviderLabel(state.activeTunnelProvider) || "tunnel"}`;
+  } else if (state.tunnelProvider === "local") {
+    el.funnelBtnLabel.textContent = "Local Only";
+    el.funnelBtn.title = "Switch Tunnel provider in Settings to expose a public URL";
   } else {
-    el.funnelBtnLabel.textContent = "Start Funnel";
+    el.funnelBtnLabel.textContent = "Start Tunnel";
+    el.funnelBtn.title = `Start public tunnel (${formatProviderLabel(state.tunnelProvider)})`;
   }
 
   if (state.tunnelState === "error" && state.tunnelError) {
@@ -754,6 +782,22 @@ function render(state: MediatorState): void {
     el.errorBannerText.textContent = state.tunnelError;
   } else {
     el.errorBanner.hidden = true;
+  }
+
+  if (state.tunnelState === "live" && state.publicUrl) {
+    el.liveUrlBar.hidden = false;
+    el.liveUrlProvider.textContent = formatProviderLabel(state.activeTunnelProvider) || "Live";
+    el.liveUrlText.textContent = state.connection.mcpUrl;
+    el.liveUrlText.title = state.connection.mcpUrl;
+    el.liveUrlCopyBtn.hidden = false;
+  } else if (state.tunnelState === "starting" && state.tunnelStatusNote) {
+    el.liveUrlBar.hidden = false;
+    el.liveUrlProvider.textContent = formatProviderLabel(state.tunnelProvider) || "Tunnel";
+    el.liveUrlText.textContent = state.tunnelStatusNote;
+    el.liveUrlText.title = state.tunnelStatusNote;
+    el.liveUrlCopyBtn.hidden = true;
+  } else {
+    el.liveUrlBar.hidden = true;
   }
 
   document.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach((btn) => {
@@ -862,6 +906,12 @@ el.funnelBtn.addEventListener("click", async () => {
 
 el.errorRetryBtn.addEventListener("click", async () => {
   render(await window.piMcp.startFunnel());
+});
+
+el.liveUrlCopyBtn.addEventListener("click", async () => {
+  if (!currentState?.connection.mcpUrl) return;
+  await window.piMcp.copyText(currentState.connection.mcpUrl);
+  flashButtonLabel(el.liveUrlCopyBtn, "Copied");
 });
 
 document.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach((btn) => {
@@ -984,6 +1034,13 @@ el.optAutoFunnel.addEventListener("change", async () => {
 
 el.optRememberBoundary.addEventListener("change", async () => {
   render(await window.piMcp.setRememberWorkspaceBoundary(el.optRememberBoundary.checked));
+});
+
+document.querySelectorAll<HTMLButtonElement>(".provider-pill").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const provider = btn.dataset.provider as TunnelProvider;
+    render(await window.piMcp.setTunnelProvider(provider));
+  });
 });
 
 document.querySelectorAll<HTMLButtonElement>(".theme-pill").forEach((btn) => {

@@ -6,6 +6,7 @@ import type {
   SecurityMode,
   SkillDocument,
   ThemeMode,
+  TunnelProvider,
 } from "../shared/types";
 
 const api: PiMcpApi = {
@@ -26,6 +27,8 @@ const api: PiMcpApi = {
     ipcRenderer.invoke("pi:setIncludeGlobalAgentsSkills", include) as Promise<MediatorState>,
   setAutoStartFunnel: (autoStart: boolean) =>
     ipcRenderer.invoke("pi:setAutoStartFunnel", autoStart) as Promise<MediatorState>,
+  setTunnelProvider: (provider: TunnelProvider) =>
+    ipcRenderer.invoke("pi:setTunnelProvider", provider) as Promise<MediatorState>,
   setTheme: (theme: ThemeMode) => ipcRenderer.invoke("pi:setTheme", theme) as Promise<MediatorState>,
   startFunnel: () => ipcRenderer.invoke("pi:startFunnel") as Promise<MediatorState>,
   stopFunnel: () => ipcRenderer.invoke("pi:stopFunnel") as Promise<MediatorState>,

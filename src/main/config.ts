@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { InstructionsConfig, SecurityMode, ThemeMode } from "../shared/types";
+import type { InstructionsConfig, SecurityMode, ThemeMode, TunnelProvider } from "../shared/types";
 
 export interface MediatorConfigOptions {
   host?: string;
@@ -16,6 +16,7 @@ export interface MediatorConfigOptions {
   securityMode?: SecurityMode;
   includeGlobalAgentsSkills?: boolean;
   autoStartFunnel?: boolean;
+  tunnelProvider?: TunnelProvider;
   theme?: ThemeMode;
 }
 
@@ -38,6 +39,7 @@ interface StoredPrefs {
   unrestricted?: boolean;
   includeGlobalAgentsSkills?: boolean;
   autoStartFunnel?: boolean;
+  tunnelProvider?: TunnelProvider;
   theme?: ThemeMode;
 }
 
@@ -73,6 +75,7 @@ export class Config {
   public securityMode: SecurityMode;
   public includeGlobalAgentsSkills: boolean;
   public autoStartFunnel: boolean;
+  public tunnelProvider: TunnelProvider;
   public theme: ThemeMode;
   public recentWorkspaces: string[] = [];
   public pinnedWorkspaces: string[] = [];
@@ -121,6 +124,9 @@ export class Config {
     this.includeGlobalAgentsSkills =
       opts.includeGlobalAgentsSkills ?? prefs.includeGlobalAgentsSkills ?? false;
     this.autoStartFunnel = opts.autoStartFunnel ?? prefs.autoStartFunnel ?? true;
+    const validProviders: TunnelProvider[] = ["auto", "cloudflare", "ssh", "tailscale", "local"];
+    const candidateProvider = opts.tunnelProvider ?? prefs.tunnelProvider ?? "auto";
+    this.tunnelProvider = validProviders.includes(candidateProvider) ? candidateProvider : "auto";
     this.theme = opts.theme ?? prefs.theme ?? "system";
     this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
     this.workspaceBoundaries =
@@ -235,6 +241,7 @@ export class Config {
       unrestricted: this.unrestricted,
       includeGlobalAgentsSkills: this.includeGlobalAgentsSkills,
       autoStartFunnel: this.autoStartFunnel,
+      tunnelProvider: this.tunnelProvider,
       theme: this.theme,
     };
     atomicWriteJson(this.prefsPath, payload);
@@ -408,6 +415,11 @@ export class Config {
 
   public setAutoStartFunnel(autoStart: boolean): void {
     this.autoStartFunnel = autoStart;
+    this._savePrefs();
+  }
+
+  public setTunnelProvider(provider: TunnelProvider): void {
+    this.tunnelProvider = provider;
     this._savePrefs();
   }
 

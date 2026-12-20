@@ -1,8 +1,8 @@
 {
   "name": "pi-mcp-mediator",
   "productName": "Pi-MCP",
-  "version": "2.0.0",
-  "description": "Windows Electron Mediator for Pi-MCP with Tailscale Funnel, security modes, and Antigravity CLI skill parity.",
+  "version": "2.1.0",
+  "description": "Portable Windows Electron Mediator for Pi-MCP with zero-admin Cloudflare/SSH tunnels, optional Tailscale Funnel, security modes, and CLI skill parity.",
   "main": "out/main/index.js",
   "scripts": {
     "build:main": "tsc -p tsconfig.json",
@@ -28,7 +28,7 @@
     "typescript": "^5.7.2"
   },
   "build": {
-    "appId": "com.mantissa.pimcp",
+    "appId": "io.github.kanaya23.pimcp",
     "productName": "Pi-MCP",
     "directories": {
       "output": "dist"

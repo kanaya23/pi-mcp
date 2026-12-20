@@ -49,6 +49,23 @@ export class TailscaleManager {
     return this.tsPath;
   }
 
+  public async hasActiveLogin(): Promise<boolean> {
+    const cli = this._cli();
+    if (cli === "tailscale") {
+      // Quick PATH check via status command with tight timeout
+    } else if (!fs.existsSync(cli)) {
+      return false;
+    }
+    const res = await runTs(cli, ["status", "--json"], 4_000);
+    if (res.code !== 0 || !res.stdout.trim()) return false;
+    try {
+      const parsed = JSON.parse(res.stdout) as { BackendState?: string; Self?: { DNSName?: string } };
+      return parsed.BackendState === "Running" && Boolean((parsed.Self?.DNSName ?? "").replace(/\.+$/, ""));
+    } catch {
+      return false;
+    }
+  }
+
   public async detectDnsName(): Promise<string> {
     const ts = this._cli();
     const res = await runTs(ts, ["status", "--json"], 20_000);

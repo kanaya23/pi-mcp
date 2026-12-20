@@ -43,7 +43,7 @@
 
         <button id="funnel-btn" class="primary-cta" type="button">
           <span id="funnel-spinner" class="spinner" hidden aria-hidden="true"></span>
-          <span id="funnel-btn-label">Start Funnel</span>
+          <span id="funnel-btn-label">Start Tunnel</span>
         </button>
 
         <button id="settings-btn" class="icon-btn" type="button" aria-label="Settings and connection">
@@ -57,6 +57,12 @@
     <div id="error-banner" class="error-banner" role="alert" hidden>
       <span id="error-banner-text"></span>
       <button id="error-retry-btn" class="text-btn" type="button">Retry</button>
+    </div>
+
+    <div id="live-url-bar" class="live-url-bar" aria-live="polite" hidden>
+      <span id="live-url-provider" class="live-url-badge"></span>
+      <code id="live-url-text" class="live-url-code"></code>
+      <button id="live-url-copy-btn" class="tonal-btn" type="button">Copy URL</button>
     </div>
 
     <section class="security-section" aria-label="Security posture">
@@ -166,7 +172,7 @@
 
       <div class="dialog-body">
         <div class="field-group">
-          <div class="field-label">MCP Server URL</div>
+          <div class="field-label">MCP Server URL <span id="conn-provider-label" class="field-label-tag"></span></div>
           <div class="copy-row">
             <code id="conn-url" class="mono-box"></code>
             <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-url">Copy</button>
@@ -220,9 +226,20 @@
         </label>
 
         <label class="switch-row">
-          <span>Auto-start Tailscale Funnel on launch</span>
+          <span>Auto-start public tunnel on launch</span>
           <input id="opt-auto-funnel" type="checkbox" />
         </label>
+
+        <div class="theme-row">
+          <span class="field-label">Tunnel provider</span>
+          <div class="theme-pills" role="radiogroup" aria-label="Tunnel provider">
+            <button class="provider-pill" type="button" data-provider="auto">Auto</button>
+            <button class="provider-pill" type="button" data-provider="cloudflare">Cloudflare</button>
+            <button class="provider-pill" type="button" data-provider="ssh">SSH</button>
+            <button class="provider-pill" type="button" data-provider="tailscale">Tailscale</button>
+            <button class="provider-pill" type="button" data-provider="local">Local</button>
+          </div>
+        </div>
 
         <label class="switch-row">
           <span>Remember Jailed / Full PC per workspace</span>

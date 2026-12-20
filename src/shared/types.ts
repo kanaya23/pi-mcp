@@ -1,6 +1,8 @@
 export type SecurityMode = "turbo" | "turbo-guarded" | "request-review";
 export type ThemeMode = "system" | "light" | "dark";
 export type TunnelState = "stopped" | "starting" | "live" | "stopping" | "error";
+export type TunnelProvider = "auto" | "cloudflare" | "ssh" | "tailscale" | "local";
+export type ActiveTunnelProvider = "cloudflare" | "ssh" | "tailscale" | "local" | "";
 export type SkillSource = "workspace" | "personal" | "plugin" | "global";
 
 export interface SkillSummary {
@@ -93,6 +95,9 @@ export interface MediatorState {
   theme: ThemeMode;
   resolvedDark: boolean;
   tunnelState: TunnelState;
+  tunnelProvider: TunnelProvider;
+  activeTunnelProvider: ActiveTunnelProvider;
+  tunnelStatusNote: string;
   tunnelError: string;
   publicUrl: string;
   workspaceEpoch: number;
@@ -120,6 +125,7 @@ export interface PiMcpApi {
   setUnrestricted(unrestricted: boolean): Promise<MediatorState>;
   setIncludeGlobalAgentsSkills(include: boolean): Promise<MediatorState>;
   setAutoStartFunnel(autoStart: boolean): Promise<MediatorState>;
+  setTunnelProvider(provider: TunnelProvider): Promise<MediatorState>;
   setTheme(theme: ThemeMode): Promise<MediatorState>;
   startFunnel(): Promise<MediatorState>;
   stopFunnel(): Promise<MediatorState>;

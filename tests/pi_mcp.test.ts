@@ -14,6 +14,7 @@ import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
 import { getWindowsEnv } from "../src/main/tools";
+import { extractTunnelUrl, findSshCli, TunnelManager } from "../src/main/tunnel";
 
 function makeMinimalPng(width = 8, height = 8): Buffer {
   const raw = Buffer.alloc((width * 3 + 1) * height, 0x40);
@@ -1439,5 +1440,42 @@ test("Session hardening: PYTHONUTF8 env, PS here-string rule, explicit powershel
     );
   } finally {
     await h.cleanup();
+  }
+});
+
+test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and provider persistence", async () => {
+  // 1. Cloudflare Quick Tunnel URL extraction
+  const cfLog =
+    "2026-12-20T04:00:00Z INF +----------------------------------------------------------------+\n" +
+    "2026-12-20T04:00:00Z INF |  https://alpha-beta-gamma-123.trycloudflare.com                |\n";
+  assert.equal(extractTunnelUrl(cfLog, "cloudflare"), "https://alpha-beta-gamma-123.trycloudflare.com");
+  assert.equal(extractTunnelUrl("no url here", "cloudflare"), null);
+
+  // 2. SSH localhost.run URL extraction
+  const sshLog = "a1b2c3.lhr.life tunneled with tls termination, https://a1b2c3.lhr.life\n";
+  assert.equal(extractTunnelUrl(sshLog, "ssh"), "https://a1b2c3.lhr.life");
+  assert.equal(extractTunnelUrl("https://demo-site.localhost.run ready", "ssh"), "https://demo-site.localhost.run");
+
+  // 3. Built-in SSH discovery works on Windows 10/11
+  if (process.platform === "win32") {
+    assert.ok(findSshCli(), "Expected Windows OpenSSH ssh.exe to be found");
+  }
+
+  // 4. Local mode returns immediately with empty publicUrl and activeProvider='local'
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-tunnel-"));
+  try {
+    const cfg = new Config({ dataDir: tmpData, port: 0 }, true);
+    assert.equal(cfg.tunnelProvider, "auto");
+    cfg.setTunnelProvider("cloudflare");
+    const cfg2 = new Config({ dataDir: tmpData, port: 0 }, false);
+    assert.equal(cfg2.tunnelProvider, "cloudflare");
+
+    const tm = new TunnelManager(tmpData);
+    const res = await tm.start(3847, "local");
+    assert.equal(res.publicUrl, "");
+    assert.equal(res.activeProvider, "local");
+    await tm.stop();
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

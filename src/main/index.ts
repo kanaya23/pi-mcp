@@ -13,11 +13,13 @@ import {
 } from "electron";
 import path from "node:path";
 import type {
+  ActiveTunnelProvider,
   ApprovalRequest,
   InstructionsConfig,
   MediatorState,
   SecurityMode,
   ThemeMode,
+  TunnelProvider,
   TunnelState,
 } from "../shared/types";
 import { Config } from "./config";
@@ -25,7 +27,7 @@ import { FlightRecorder } from "./flight_recorder";
 import { ApprovalManager } from "./security";
 import { PiMCPServer } from "./server";
 import { SkillRegistry } from "./skills";
-import { TailscaleManager } from "./tailscale";
+import { TunnelManager } from "./tunnel";
 
 const NO_FUNNEL = process.argv.includes("--no-funnel");
 
@@ -35,6 +37,8 @@ let isQuitting = false;
 let cleanupStarted = false;
 
 let tunnelState: TunnelState = "stopped";
+let activeTunnelProvider: ActiveTunnelProvider = "";
+let tunnelStatusNote = "";
 let tunnelError = "";
 
 const config = new Config({ port: 3847 });
@@ -59,7 +63,7 @@ const mcpServer = new PiMCPServer({
   onActivityChange: () => emitState(),
 });
 
-const tailscale = new TailscaleManager();
+const tunnel = new TunnelManager(config.dataDir);
 
 function resolveAppIconPath(): string {
   return app.isPackaged
@@ -82,6 +86,9 @@ function buildState(): MediatorState {
     theme: config.theme,
     resolvedDark: nativeTheme.shouldUseDarkColors,
     tunnelState,
+    tunnelProvider: config.tunnelProvider,
+    activeTunnelProvider,
+    tunnelStatusNote,
     tunnelError,
     publicUrl: config.publicUrl,
     workspaceEpoch: mcpServer.workspaceEpoch,
@@ -154,16 +161,46 @@ async function startFunnelFlow(): Promise<MediatorState> {
   if (tunnelState === "starting" || tunnelState === "live") {
     return buildState();
   }
+  if (config.tunnelProvider === "local") {
+    config.publicUrl = "";
+    activeTunnelProvider = "local";
+    tunnelState = "stopped";
+    tunnelStatusNote = "";
+    tunnelError = "";
+    emitState();
+    return buildState();
+  }
   tunnelState = "starting";
+  tunnelStatusNote = "Initializing tunnel...";
   tunnelError = "";
   emitState();
 
   try {
-    const publicUrl = await tailscale.startFunnel(config.port);
-    config.publicUrl = publicUrl;
-    tunnelState = "live";
+    const res = await tunnel.start(
+      config.port,
+      config.tunnelProvider,
+      (note) => {
+        tunnelStatusNote = note;
+        emitState();
+      },
+      (prov, code) => {
+        if (cleanupStarted || tunnelState !== "live") return;
+        config.publicUrl = "";
+        activeTunnelProvider = "";
+        tunnelStatusNote = "";
+        tunnelState = "error";
+        tunnelError = `${prov} tunnel closed unexpectedly (code ${code ?? "null"}). Click Retry to reconnect.`;
+        emitState();
+      },
+    );
+    config.publicUrl = res.publicUrl;
+    activeTunnelProvider = res.activeProvider;
+    tunnelStatusNote = "";
+    tunnelState = res.publicUrl ? "live" : "stopped";
     tunnelError = "";
   } catch (err: unknown) {
+    activeTunnelProvider = "";
+    tunnelStatusNote = "";
     tunnelState = "error";
     tunnelError = err instanceof Error ? err.message : String(err);
   }
@@ -176,12 +213,14 @@ async function stopFunnelFlow(): Promise<MediatorState> {
     return buildState();
   }
   tunnelState = "stopping";
+  tunnelStatusNote = "";
   tunnelError = "";
   emitState();
 
   try {
-    await tailscale.stopFunnel();
+    await tunnel.stop();
     config.publicUrl = "";
+    activeTunnelProvider = "";
     tunnelState = "stopped";
   } catch (err: unknown) {
     tunnelState = "error";
@@ -233,7 +272,7 @@ function updateTrayMenu(): void {
       ],
     },
     {
-      label: isLive ? "Stop Funnel" : "Start Funnel",
+      label: isLive ? "Stop Tunnel" : "Start Tunnel",
       click: () => {
         if (isLive) {
           void stopFunnelFlow();
@@ -302,7 +341,7 @@ async function shutdownAndQuit(): Promise<void> {
   cleanupStarted = true;
   isQuitting = true;
   try {
-    await tailscale.stopFunnel();
+    await tunnel.stop();
   } catch {
     // ignore cleanup failure
   }
@@ -384,6 +423,21 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("pi:setAutoStartFunnel", (_e, autoStart: boolean) => {
     config.setAutoStartFunnel(Boolean(autoStart));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setTunnelProvider", async (_e, provider: TunnelProvider) => {
+    const valid: TunnelProvider[] = ["auto", "cloudflare", "ssh", "tailscale", "local"];
+    const next: TunnelProvider = valid.includes(provider) ? provider : "auto";
+    const changed = next !== config.tunnelProvider;
+    config.setTunnelProvider(next);
+    if (changed && tunnelState === "live") {
+      await stopFunnelFlow();
+      if (next !== "local") {
+        void startFunnelFlow();
+      }
+    }
     emitState();
     return buildState();
   });
@@ -518,7 +572,7 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    app.setAppUserModelId("com.mantissa.pimcp");
+    app.setAppUserModelId("io.github.kanaya23.pimcp");
     nativeTheme.themeSource = config.theme;
     nativeTheme.on("updated", () => emitState());
 
