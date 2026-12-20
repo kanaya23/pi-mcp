@@ -1374,15 +1374,22 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="swiss-cli"] .outlined-chip,
 :root[data-ui-style="swiss-cli"] .primary-cta,
 :root[data-ui-style="swiss-cli"] .icon-btn,
+:root[data-ui-style="swiss-cli"] .mini-icon-btn,
 :root[data-ui-style="swiss-cli"] .tonal-btn,
 :root[data-ui-style="swiss-cli"] .text-btn,
 :root[data-ui-style="swiss-cli"] .danger-outlined-btn,
+:root[data-ui-style="swiss-cli"] .compact-pill-btn,
 :root[data-ui-style="swiss-cli"] .filter-chip,
 :root[data-ui-style="swiss-cli"] .preset-chip,
 :root[data-ui-style="swiss-cli"] .search-input,
+:root[data-ui-style="swiss-cli"] .note-input,
 :root[data-ui-style="swiss-cli"] .hook-textarea,
+:root[data-ui-style="swiss-cli"] .mono-box,
+:root[data-ui-style="swiss-cli"] .code-preview,
+:root[data-ui-style="swiss-cli"] .progress-track,
 :root[data-ui-style="swiss-cli"] .popover-menu,
 :root[data-ui-style="swiss-cli"] .popover-row,
+:root[data-ui-style="swiss-cli"] .popover-item,
 :root[data-ui-style="swiss-cli"] .m3-dialog,
 :root[data-ui-style="swiss-cli"] .theme-pills,
 :root[data-ui-style="swiss-cli"] .ngrok-settings-box,
@@ -1391,29 +1398,48 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="swiss-cli"] .live-url-badge,
 :root[data-ui-style="swiss-cli"] .error-banner,
 :root[data-ui-style="swiss-cli"] .status-strip,
+:root[data-ui-style="swiss-cli"] .task-pill-row,
 :root[data-ui-style="swiss-cli"] .grants-strip,
+:root[data-ui-style="swiss-cli"] .grant-chip,
+:root[data-ui-style="swiss-cli"] .risk-tag,
+:root[data-ui-style="swiss-cli"] .skill-source,
+:root[data-ui-style="swiss-cli"] .count-tag,
+:root[data-ui-style="swiss-cli"] .instr-block,
+:root[data-ui-style="swiss-cli"] .directive-row,
 :root[data-ui-style="swiss-cli"] .skill-code-view {
   border-radius: 0px;
 }
 
 :root[data-ui-style="swiss-cli"] .tonal-chip,
 :root[data-ui-style="swiss-cli"] .outlined-chip,
-:root[data-ui-style="swiss-cli"] .primary-cta {
+:root[data-ui-style="swiss-cli"] .top-bar .primary-cta {
   height: 30px;
   padding: 0 10px;
   font-size: 12px;
 }
 
-:root[data-ui-style="swiss-cli"] .primary-cta {
+:root[data-ui-style="swiss-cli"] .top-bar .primary-cta {
   background: transparent;
   color: var(--md-on-surface);
   border: 1px solid var(--md-outline);
 }
 
-:root[data-ui-style="swiss-cli"] .primary-cta.is-live {
+:root[data-ui-style="swiss-cli"] .top-bar .primary-cta.is-live {
   background: var(--md-primary);
   color: var(--md-on-primary);
   border-color: var(--md-primary);
+}
+
+:root[data-ui-style="swiss-cli"] .dialog-footer .primary-cta {
+  height: 32px;
+  padding: 0 16px;
+}
+
+:root[data-ui-style="swiss-cli"] .popover-menu {
+  top: 34px;
+  right: 0;
+  left: auto;
+  padding: 4px;
 }
 
 :root[data-ui-style="swiss-cli"] .tonal-chip svg,
@@ -1462,6 +1488,43 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   font-size: 12px;
 }
 
+:root[data-ui-style="swiss-cli"] .error-banner {
+  background: transparent;
+  border: 1px solid var(--md-on-error-container);
+  color: var(--md-on-error-container);
+  padding: 8px 12px;
+}
+
+:root[data-ui-style="swiss-cli"] .live-url-bar {
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--md-outline-variant);
+  padding: 4px 0 8px 0;
+}
+
+:root[data-ui-style="swiss-cli"] .live-url-badge {
+  background: transparent;
+  color: var(--md-on-ok-container);
+  padding: 0;
+}
+
+:root[data-ui-style="swiss-cli"] .live-url-badge::before {
+  content: "● ";
+}
+
+:root[data-ui-style="swiss-cli"] .task-pill-row,
+:root[data-ui-style="swiss-cli"] .grant-chip {
+  background: transparent;
+  border: 1px solid var(--md-outline-variant);
+  color: var(--md-on-surface-variant);
+  padding: 4px 10px;
+}
+
+:root[data-ui-style="swiss-cli"] .grant-chip {
+  border-color: var(--md-on-warn-container);
+  color: var(--md-on-warn-container);
+}
+
 :root[data-ui-style="swiss-cli"] .content-card {
   background: transparent;
   border: none;
@@ -1472,8 +1535,13 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 
 :root[data-ui-style="swiss-cli"] .tab-header {
   border-bottom: 1px solid var(--md-outline-variant);
-  padding: 0 0 0 0;
+  padding: 0 0 4px 0;
   margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+:root[data-ui-style="swiss-cli"] .tab-panel {
+  padding: 4px 0;
 }
 
 :root[data-ui-style="swiss-cli"] .tab-btn {
@@ -1493,6 +1561,37 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="swiss-cli"] .tab-btn.active .count-tag {
   background: transparent;
   color: var(--md-on-surface-variant);
+}
+
+:root[data-ui-style="swiss-cli"] .search-input {
+  height: 28px;
+  width: 220px;
+}
+
+:root[data-ui-style="swiss-cli"] .filter-chip,
+:root[data-ui-style="swiss-cli"] .tonal-btn,
+:root[data-ui-style="swiss-cli"] .text-btn,
+:root[data-ui-style="swiss-cli"] .danger-outlined-btn,
+:root[data-ui-style="swiss-cli"] .compact-pill-btn,
+:root[data-ui-style="swiss-cli"] .preset-chip {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+:root[data-ui-style="swiss-cli"] .tonal-btn {
+  background: transparent;
+  border: 1px solid var(--md-outline);
+  color: var(--md-on-surface);
+}
+
+:root[data-ui-style="swiss-cli"] .tonal-btn:hover {
+  background: var(--md-surface);
+}
+
+:root[data-ui-style="swiss-cli"] .filter-chip[aria-pressed="true"] {
+  border-color: var(--md-on-error-container);
+  color: var(--md-on-error-container);
 }
 
 :root[data-ui-style="swiss-cli"] .activity-row {
@@ -1524,6 +1623,22 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   background: transparent;
   border-radius: 0px;
   border-bottom: 1px solid var(--md-outline-variant);
+  padding: 10px 4px;
+}
+
+:root[data-ui-style="swiss-cli"] .skill-source {
+  background: transparent;
+  border: 1px solid var(--md-outline-variant);
+  padding: 0 6px;
+}
+
+:root[data-ui-style="swiss-cli"] .instr-block {
+  background: transparent;
+  border: 1px solid var(--md-outline-variant);
+}
+
+:root[data-ui-style="swiss-cli"] .directive-row {
+  background: var(--md-surface);
 }
 
 :root[data-ui-style="swiss-cli"] .approval-card {
@@ -1531,24 +1646,37 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   border: none;
   border-left: 2px solid var(--md-on-warn-container);
   border-radius: 0px;
+  box-shadow: none;
   padding: 6px 12px;
 }
 
-:root[data-ui-style="swiss-cli"] .live-url-bar {
-  background: transparent;
-  border: none;
-  border-bottom: 1px solid var(--md-outline-variant);
-  padding: 4px 0 8px 0;
+:root[data-ui-style="swiss-cli"] .risk-tag {
+  border: 1px solid currentColor;
+  padding: 0 6px;
+  text-transform: lowercase;
 }
 
-:root[data-ui-style="swiss-cli"] .live-url-badge {
-  background: transparent;
-  color: var(--md-on-ok-container);
-  padding: 0;
+:root[data-ui-style="swiss-cli"] .note-input {
+  height: 28px;
 }
 
-:root[data-ui-style="swiss-cli"] .live-url-badge::before {
-  content: "● ";
+:root[data-ui-style="swiss-cli"] .approval-actions .primary-cta {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  border: 1px solid var(--md-primary);
+}
+
+:root[data-ui-style="swiss-cli"] .m3-dialog {
+  border: 1px solid var(--md-outline);
+}
+
+:root[data-ui-style="swiss-cli"] .mono-box {
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  padding: 5px 8px;
 }
 
 /* ==========================================================================
@@ -1599,6 +1727,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   padding: 0 8px 0 0;
   gap: 0;
   min-height: 36px;
+  position: relative;
+  z-index: 30;
 }
 
 :root[data-ui-style="powerline"] .brand-mark {
@@ -1606,6 +1736,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 }
 
 :root[data-ui-style="powerline"] .brand-group {
+  position: relative;
+  z-index: 4;
   background: #5E81AC;
   color: #ECEFF4;
   height: 36px;
@@ -1622,21 +1754,30 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="powerline"] .toolbar-controls {
   gap: 0;
   flex: 1;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
 :root[data-ui-style="powerline"] .tonal-chip,
 :root[data-ui-style="powerline"] .outlined-chip,
 :root[data-ui-style="powerline"] .primary-cta,
 :root[data-ui-style="powerline"] .icon-btn,
+:root[data-ui-style="powerline"] .mini-icon-btn,
 :root[data-ui-style="powerline"] .tonal-btn,
 :root[data-ui-style="powerline"] .text-btn,
 :root[data-ui-style="powerline"] .danger-outlined-btn,
+:root[data-ui-style="powerline"] .compact-pill-btn,
 :root[data-ui-style="powerline"] .filter-chip,
 :root[data-ui-style="powerline"] .preset-chip,
 :root[data-ui-style="powerline"] .search-input,
+:root[data-ui-style="powerline"] .note-input,
 :root[data-ui-style="powerline"] .hook-textarea,
+:root[data-ui-style="powerline"] .mono-box,
+:root[data-ui-style="powerline"] .code-preview,
+:root[data-ui-style="powerline"] .progress-track,
 :root[data-ui-style="powerline"] .popover-menu,
 :root[data-ui-style="powerline"] .popover-row,
+:root[data-ui-style="powerline"] .popover-item,
 :root[data-ui-style="powerline"] .m3-dialog,
 :root[data-ui-style="powerline"] .theme-pills,
 :root[data-ui-style="powerline"] .ngrok-settings-box,
@@ -1645,9 +1786,21 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="powerline"] .live-url-badge,
 :root[data-ui-style="powerline"] .error-banner,
 :root[data-ui-style="powerline"] .status-strip,
+:root[data-ui-style="powerline"] .task-pill-row,
 :root[data-ui-style="powerline"] .grants-strip,
+:root[data-ui-style="powerline"] .grant-chip,
+:root[data-ui-style="powerline"] .risk-tag,
+:root[data-ui-style="powerline"] .skill-source,
+:root[data-ui-style="powerline"] .count-tag,
+:root[data-ui-style="powerline"] .instr-block,
+:root[data-ui-style="powerline"] .directive-row,
 :root[data-ui-style="powerline"] .skill-code-view {
   border-radius: 0px;
+}
+
+:root[data-ui-style="powerline"] .workspace-menu-wrap {
+  position: relative;
+  z-index: 3;
 }
 
 :root[data-ui-style="powerline"] .tonal-chip {
@@ -1660,7 +1813,31 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 0 100%, 10px 50%);
 }
 
+:root[data-ui-style="powerline"] .tonal-chip:hover {
+  background: #465063;
+}
+
+/* Fix popover anchoring: workspace button is on the LEFT in powerline mode */
+:root[data-ui-style="powerline"] .popover-menu {
+  top: 36px;
+  left: 0;
+  right: auto;
+  min-width: 300px;
+  max-width: min(440px, 90vw);
+  background: #1A1D24;
+  border: 1px solid #4C566A;
+  padding: 4px;
+  z-index: 60;
+}
+
+:root[data-ui-style="powerline"] .popover-row:hover,
+:root[data-ui-style="powerline"] .popover-row.is-active {
+  background: #232833;
+}
+
 :root[data-ui-style="powerline"] .outlined-chip {
+  position: relative;
+  z-index: 2;
   height: 36px;
   background: #434C5E;
   color: #EBCB8B;
@@ -1670,24 +1847,39 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 0 100%, 10px 50%);
 }
 
+:root[data-ui-style="powerline"] .outlined-chip:hover {
+  background: #4C566A;
+}
+
 :root[data-ui-style="powerline"] .outlined-chip.active-warn {
   background: #5E3439;
   color: #ECEFF4;
 }
 
-:root[data-ui-style="powerline"] .primary-cta {
+/* Scope Powerline chevron ONLY to the top bar funnel button (not modal Done button!) */
+:root[data-ui-style="powerline"] .top-bar .primary-cta {
+  position: relative;
+  z-index: 1;
   height: 36px;
   background: #2E3440;
   color: #88C0D0;
   border: none;
-  padding: 0 18px;
+  padding: 0 20px 0 18px;
   margin-left: -8px;
   clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 0 100%, 10px 50%);
 }
 
-:root[data-ui-style="powerline"] .primary-cta.is-live {
+:root[data-ui-style="powerline"] .top-bar .primary-cta:hover:not(:disabled) {
+  background: #3B4252;
+}
+
+:root[data-ui-style="powerline"] .top-bar .primary-cta.is-live {
   background: #223026;
   color: #A3BE8C;
+}
+
+:root[data-ui-style="powerline"] .top-bar .primary-cta.is-live:hover:not(:disabled) {
+  background: #2A3C30;
 }
 
 :root[data-ui-style="powerline"] .tonal-chip svg,
@@ -1700,18 +1892,99 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   margin-left: auto;
   height: 34px;
   width: 34px;
+  flex-shrink: 0;
 }
 
-:root[data-ui-style="powerline"] .live-url-bar,
-:root[data-ui-style="powerline"] .error-banner,
+:root[data-ui-style="powerline"] .tonal-btn {
+  background: #232833;
+  border: 1px solid #4C566A;
+  color: #ECEFF4;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+:root[data-ui-style="powerline"] .tonal-btn:hover {
+  border-color: #88C0D0;
+  color: #88C0D0;
+}
+
+:root[data-ui-style="powerline"] .text-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  color: #88C0D0;
+}
+
+:root[data-ui-style="powerline"] .danger-outlined-btn,
+:root[data-ui-style="powerline"] .compact-pill-btn,
+:root[data-ui-style="powerline"] .preset-chip,
+:root[data-ui-style="powerline"] .filter-chip {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+:root[data-ui-style="powerline"] .compact-pill-btn {
+  background: #1E222A;
+  border: 1px solid #3B4252;
+  color: #D8DEE9;
+}
+
+:root[data-ui-style="powerline"] .compact-pill-btn:hover,
+:root[data-ui-style="powerline"] .compact-pill-btn.is-active {
+  background: #3B4252;
+  border-color: #88C0D0;
+  color: #88C0D0;
+}
+
+:root[data-ui-style="powerline"] .live-url-bar {
+  margin: 0;
+  border: none;
+  border-bottom: 1px solid #2E3440;
+  padding: 5px 14px;
+  background: #161920;
+}
+
+:root[data-ui-style="powerline"] .live-url-badge {
+  background: #223026;
+  color: #A3BE8C;
+  border: 1px solid #3B5241;
+  padding: 1px 7px;
+  font-size: 11px;
+}
+
+:root[data-ui-style="powerline"] .error-banner {
+  margin: 0;
+  border: none;
+  border-bottom: 1px solid #BF616A;
+  padding: 6px 14px;
+  background: #2E1D20;
+  color: #E5A0A7;
+  flex-wrap: wrap;
+}
+
 :root[data-ui-style="powerline"] .status-strip,
 :root[data-ui-style="powerline"] .grants-strip,
 :root[data-ui-style="powerline"] .approval-section {
   margin: 0;
-  border-left: none;
-  border-right: none;
-  border-top: none;
   padding: 6px 14px;
+  border-bottom: 1px solid #2E3440;
+  background: #161920;
+}
+
+:root[data-ui-style="powerline"] .task-pill-row {
+  background: #1A1D24;
+  border: 1px solid #2E3440;
+  padding: 5px 10px;
+}
+
+:root[data-ui-style="powerline"] .grant-chip {
+  background: #2C271B;
+  border: 1px solid #6E5D36;
+  color: #EBCB8B;
+  padding: 2px 8px;
+  font-size: 11.5px;
 }
 
 :root[data-ui-style="powerline"] .security-section {
@@ -1775,7 +2048,9 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   border-top: 1px solid #2E3440;
   border-bottom: none;
   padding: 0 10px 0 0;
-  min-height: 32px;
+  min-height: 36px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 :root[data-ui-style="powerline"] .tab-bar {
@@ -1794,7 +2069,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 
 :root[data-ui-style="powerline"] .tab-btn {
   border-radius: 0px;
-  height: 32px;
+  height: 36px;
   padding: 0 12px;
   font-size: 12px;
   color: #8F9BB3;
@@ -1810,7 +2085,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 
 :root[data-ui-style="powerline"] .tab-btn.active::after {
   content: "*";
-  margin-left: 2px;
+  margin-left: -2px;
 }
 
 :root[data-ui-style="powerline"] .tab-btn.active .count-tag {
@@ -1818,11 +2093,41 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   color: #14161A;
 }
 
+:root[data-ui-style="powerline"] .tab-actions {
+  gap: 6px;
+  padding: 4px 0;
+}
+
+:root[data-ui-style="powerline"] .search-input {
+  height: 26px;
+  width: 210px;
+  font-size: 12px;
+  padding: 0 8px;
+  background: #14161A;
+  border-color: #3B4252;
+}
+
+:root[data-ui-style="powerline"] .filter-chip {
+  background: transparent;
+  border-color: #3B4252;
+  color: #8F9BB3;
+}
+
+:root[data-ui-style="powerline"] .filter-chip[aria-pressed="true"] {
+  background: #3B2226;
+  border-color: #BF616A;
+  color: #BF616A;
+}
+
 :root[data-ui-style="powerline"] .activity-row {
   background: transparent;
   border-radius: 0px;
   padding: 6px 4px;
   border-bottom: 1px solid #1E222A;
+}
+
+:root[data-ui-style="powerline"] .activity-row:hover {
+  background: #181B21;
 }
 
 :root[data-ui-style="powerline"] .activity-row summary::before {
@@ -1849,10 +2154,76 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   background: #232018;
   border: 1px solid #EBCB8B;
   border-radius: 0px;
+  box-shadow: none;
+  padding: 10px 12px;
+}
+
+:root[data-ui-style="powerline"] .risk-tag {
+  text-transform: lowercase;
+  padding: 1px 7px;
+}
+
+:root[data-ui-style="powerline"] .note-input {
+  height: 28px;
+  font-size: 12px;
+  background: #14161A;
+}
+
+:root[data-ui-style="powerline"] .approval-actions .primary-cta {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  background: #88C0D0;
+  color: #14161A;
+  border: 1px solid #88C0D0;
 }
 
 :root[data-ui-style="powerline"] .skill-row {
   background: #1A1D24;
   border: 1px solid #2E3440;
   border-radius: 0px;
+}
+
+:root[data-ui-style="powerline"] .skill-source {
+  background: #14161A;
+  border: 1px solid #2E3440;
+  padding: 0 6px;
+}
+
+:root[data-ui-style="powerline"] .instr-block {
+  background: #1A1D24;
+  border: 1px solid #2E3440;
+}
+
+:root[data-ui-style="powerline"] .directive-row {
+  background: #14161A;
+  border: 1px solid #242933;
+}
+
+:root[data-ui-style="powerline"] .m3-dialog {
+  background: #1A1D24;
+  border: 1px solid #4C566A;
+}
+
+:root[data-ui-style="powerline"] .dialog-inner {
+  padding: 16px 18px;
+}
+
+:root[data-ui-style="powerline"] .dialog-footer .primary-cta {
+  height: 30px;
+  padding: 0 16px;
+  background: #88C0D0;
+  color: #14161A;
+  border: none;
+}
+
+:root[data-ui-style="powerline"] .mono-box {
+  background: #14161A;
+  border: 1px solid #2E3440;
+  padding: 5px 8px;
+}
+
+:root[data-ui-style="powerline"] .ngrok-settings-box {
+  background: #14161A;
+  border-color: #2E3440;
 }
