@@ -9,6 +9,7 @@ import type {
   SkillSummary,
   ThemeMode,
   TunnelProvider,
+  UiStyle,
 } from "../shared/types.js";
 
 declare global {
@@ -764,11 +765,16 @@ function renderSettingsValues(state: MediatorState): void {
   document.querySelectorAll<HTMLButtonElement>(".theme-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.theme === state.theme);
   });
+
+  document.querySelectorAll<HTMLButtonElement>(".style-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.uiStyle === (state.uiStyle || "material"));
+  });
 }
 
 function render(state: MediatorState): void {
   currentState = state;
   document.documentElement.dataset.theme = state.resolvedDark ? "dark" : "light";
+  document.documentElement.dataset.uiStyle = state.uiStyle || "material";
 
   el.workspaceLabel.textContent = folderBasename(state.rootDir);
   el.workspaceBtn.title = state.rootDir;
@@ -1096,6 +1102,13 @@ document.querySelectorAll<HTMLButtonElement>(".theme-pill").forEach((btn) => {
   btn.addEventListener("click", async () => {
     const theme = btn.dataset.theme as ThemeMode;
     render(await window.piMcp.setTheme(theme));
+  });
+});
+
+document.querySelectorAll<HTMLButtonElement>(".style-pill").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const style = btn.dataset.uiStyle as UiStyle;
+    render(await window.piMcp.setUiStyle(style));
   });
 });
 

@@ -1,5 +1,6 @@
 export type SecurityMode = "turbo" | "turbo-guarded" | "request-review";
 export type ThemeMode = "system" | "light" | "dark";
+export type UiStyle = "material" | "swiss-cli" | "powerline";
 export type TunnelState = "stopped" | "starting" | "live" | "stopping" | "error";
 export type TunnelProvider = "auto" | "ngrok" | "cloudflare" | "ssh" | "tailscale" | "local";
 export type ActiveTunnelProvider = "ngrok" | "cloudflare" | "ssh" | "tailscale" | "local" | "";
@@ -93,6 +94,7 @@ export interface MediatorState {
   includeGlobalAgentsSkills: boolean;
   autoStartFunnel: boolean;
   theme: ThemeMode;
+  uiStyle: UiStyle;
   resolvedDark: boolean;
   tunnelState: TunnelState;
   tunnelProvider: TunnelProvider;
@@ -131,6 +133,7 @@ export interface PiMcpApi {
   setTunnelProvider(provider: TunnelProvider): Promise<MediatorState>;
   setNgrokConfig(authToken: string, domain: string): Promise<MediatorState>;
   setTheme(theme: ThemeMode): Promise<MediatorState>;
+  setUiStyle(style: UiStyle): Promise<MediatorState>;
   startFunnel(): Promise<MediatorState>;
   stopFunnel(): Promise<MediatorState>;
   newSession(): Promise<MediatorState>;

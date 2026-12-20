@@ -1263,6 +1263,21 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   flex: 1;
 }
 
+.style-pill {
+  border: none;
+  background: transparent;
+  padding: 6px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  color: var(--md-on-surface-variant);
+}
+
+.style-pill.active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+
 @media (max-width: 680px) {
   .cred-grid {
     grid-template-columns: 1fr;
@@ -1270,4 +1285,574 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   .search-input {
     width: 160px;
   }
+}
+
+/* ==========================================================================
+   Interface Style 2: Swiss Minimal CLI (Ghostty / Claude Code)
+   Respects both Light and Dark via [data-theme]
+   ========================================================================== */
+:root[data-ui-style="swiss-cli"] {
+  --md-bg: #FAFAFA;
+  --md-surface-low: #FAFAFA;
+  --md-surface: #F4F4F5;
+  --md-surface-high: #E4E4E7;
+  --md-outline: #A1A1AA;
+  --md-outline-variant: #E4E4E7;
+  --md-on-surface: #18181B;
+  --md-on-surface-variant: #71717A;
+  --md-primary: #18181B;
+  --md-on-primary: #FAFAFA;
+  --md-primary-container: #18181B;
+  --md-on-primary-container: #FAFAFA;
+  --md-ok-container: transparent;
+  --md-on-ok-container: #16A34A;
+  --md-error-container: transparent;
+  --md-on-error-container: #DC2626;
+  --md-warn-container: transparent;
+  --md-on-warn-container: #D97706;
+  --md-elevation: 0 4px 16px rgba(0, 0, 0, 0.08);
+}
+
+:root[data-ui-style="swiss-cli"][data-theme="dark"] {
+  --md-bg: #0B0C0E;
+  --md-surface-low: #0B0C0E;
+  --md-surface: #141518;
+  --md-surface-high: #1E2025;
+  --md-outline: #52525B;
+  --md-outline-variant: #232326;
+  --md-on-surface: #E4E4E7;
+  --md-on-surface-variant: #71717A;
+  --md-primary: #E4E4E7;
+  --md-on-primary: #0B0C0E;
+  --md-primary-container: #E4E4E7;
+  --md-on-primary-container: #0B0C0E;
+  --md-ok-container: transparent;
+  --md-on-ok-container: #22C55E;
+  --md-error-container: transparent;
+  --md-on-error-container: #EF4444;
+  --md-warn-container: transparent;
+  --md-on-warn-container: #F59E0B;
+  --md-elevation: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+:root[data-ui-style="swiss-cli"] body,
+:root[data-ui-style="swiss-cli"] button,
+:root[data-ui-style="swiss-cli"] input,
+:root[data-ui-style="swiss-cli"] textarea {
+  font-family: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+}
+
+:root[data-ui-style="swiss-cli"] .app-shell {
+  padding: 12px 18px;
+  gap: 12px;
+}
+
+:root[data-ui-style="swiss-cli"] .top-bar {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+
+:root[data-ui-style="swiss-cli"] .brand-mark {
+  display: none;
+}
+
+:root[data-ui-style="swiss-cli"] .app-title {
+  font-size: 14px;
+  font-weight: 700;
+  text-transform: lowercase;
+  letter-spacing: 0.01em;
+}
+
+:root[data-ui-style="swiss-cli"] .app-title::before {
+  content: "> ";
+  color: var(--md-on-surface-variant);
+}
+
+:root[data-ui-style="swiss-cli"] .tonal-chip,
+:root[data-ui-style="swiss-cli"] .outlined-chip,
+:root[data-ui-style="swiss-cli"] .primary-cta,
+:root[data-ui-style="swiss-cli"] .icon-btn,
+:root[data-ui-style="swiss-cli"] .tonal-btn,
+:root[data-ui-style="swiss-cli"] .text-btn,
+:root[data-ui-style="swiss-cli"] .danger-outlined-btn,
+:root[data-ui-style="swiss-cli"] .filter-chip,
+:root[data-ui-style="swiss-cli"] .preset-chip,
+:root[data-ui-style="swiss-cli"] .search-input,
+:root[data-ui-style="swiss-cli"] .hook-textarea,
+:root[data-ui-style="swiss-cli"] .popover-menu,
+:root[data-ui-style="swiss-cli"] .popover-row,
+:root[data-ui-style="swiss-cli"] .m3-dialog,
+:root[data-ui-style="swiss-cli"] .theme-pills,
+:root[data-ui-style="swiss-cli"] .ngrok-settings-box,
+:root[data-ui-style="swiss-cli"] .ngrok-input,
+:root[data-ui-style="swiss-cli"] .live-url-bar,
+:root[data-ui-style="swiss-cli"] .live-url-badge,
+:root[data-ui-style="swiss-cli"] .error-banner,
+:root[data-ui-style="swiss-cli"] .status-strip,
+:root[data-ui-style="swiss-cli"] .grants-strip,
+:root[data-ui-style="swiss-cli"] .skill-code-view {
+  border-radius: 0px;
+}
+
+:root[data-ui-style="swiss-cli"] .tonal-chip,
+:root[data-ui-style="swiss-cli"] .outlined-chip,
+:root[data-ui-style="swiss-cli"] .primary-cta {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+:root[data-ui-style="swiss-cli"] .primary-cta {
+  background: transparent;
+  color: var(--md-on-surface);
+  border: 1px solid var(--md-outline);
+}
+
+:root[data-ui-style="swiss-cli"] .primary-cta.is-live {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  border-color: var(--md-primary);
+}
+
+:root[data-ui-style="swiss-cli"] .tonal-chip svg,
+:root[data-ui-style="swiss-cli"] .outlined-chip svg,
+:root[data-ui-style="swiss-cli"] .seg-btn svg {
+  display: none;
+}
+
+:root[data-ui-style="swiss-cli"] .outlined-chip.active-warn {
+  border-color: var(--md-on-warn-container);
+  color: var(--md-on-warn-container);
+}
+
+:root[data-ui-style="swiss-cli"] .security-section {
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--md-outline-variant);
+  border-radius: 0px;
+  padding: 0 0 10px 0;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+:root[data-ui-style="swiss-cli"] .segmented-group {
+  border-radius: 0px;
+  border: 1px solid var(--md-outline-variant);
+  width: auto;
+}
+
+:root[data-ui-style="swiss-cli"] .seg-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="swiss-cli"] .seg-btn[aria-checked="true"] {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+
+:root[data-ui-style="swiss-cli"] .security-caption {
+  margin: 0;
+  font-size: 12px;
+}
+
+:root[data-ui-style="swiss-cli"] .content-card {
+  background: transparent;
+  border: none;
+  border-radius: 0px;
+  padding: 0;
+  box-shadow: none;
+}
+
+:root[data-ui-style="swiss-cli"] .tab-header {
+  border-bottom: 1px solid var(--md-outline-variant);
+  padding: 0 0 0 0;
+  margin-bottom: 8px;
+}
+
+:root[data-ui-style="swiss-cli"] .tab-btn {
+  border-radius: 0px;
+  padding: 6px 10px;
+  background: transparent;
+  border-bottom: 2px solid transparent;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="swiss-cli"] .tab-btn.active {
+  background: transparent;
+  color: var(--md-on-surface);
+  border-bottom-color: var(--md-on-surface);
+}
+
+:root[data-ui-style="swiss-cli"] .tab-btn.active .count-tag {
+  background: transparent;
+  color: var(--md-on-surface-variant);
+}
+
+:root[data-ui-style="swiss-cli"] .activity-row {
+  background: transparent;
+  border-radius: 0px;
+  padding: 5px 4px;
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+
+:root[data-ui-style="swiss-cli"] .activity-row:hover {
+  background: var(--md-surface);
+}
+
+:root[data-ui-style="swiss-cli"] .act-tool {
+  background: transparent;
+  border-radius: 0px;
+  padding: 0;
+  min-width: 68px;
+  color: var(--md-on-surface);
+}
+
+:root[data-ui-style="swiss-cli"] .outcome-badge {
+  border-radius: 0px;
+  padding: 0 4px;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="swiss-cli"] .skill-row {
+  background: transparent;
+  border-radius: 0px;
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+
+:root[data-ui-style="swiss-cli"] .approval-card {
+  background: transparent;
+  border: none;
+  border-left: 2px solid var(--md-on-warn-container);
+  border-radius: 0px;
+  padding: 6px 12px;
+}
+
+:root[data-ui-style="swiss-cli"] .live-url-bar {
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--md-outline-variant);
+  padding: 4px 0 8px 0;
+}
+
+:root[data-ui-style="swiss-cli"] .live-url-badge {
+  background: transparent;
+  color: var(--md-on-ok-container);
+  padding: 0;
+}
+
+:root[data-ui-style="swiss-cli"] .live-url-badge::before {
+  content: "● ";
+}
+
+/* ==========================================================================
+   Interface Style 4: Powerline / tmux Stream (Starship / Oh My Zsh)
+   ========================================================================== */
+:root[data-ui-style="powerline"] {
+  color-scheme: dark;
+  --md-bg: #14161A;
+  --md-surface-low: #1A1D24;
+  --md-surface: #1E222A;
+  --md-surface-high: #2E3440;
+  --md-outline: #4C566A;
+  --md-outline-variant: #2E3440;
+  --md-on-surface: #ECEFF4;
+  --md-on-surface-variant: #8F9BB3;
+  --md-primary: #88C0D0;
+  --md-on-primary: #14161A;
+  --md-primary-container: #5E81AC;
+  --md-on-primary-container: #ECEFF4;
+  --md-error: #BF616A;
+  --md-error-container: #3B2226;
+  --md-on-error-container: #BF616A;
+  --md-warn-container: #3B3220;
+  --md-on-warn-container: #EBCB8B;
+  --md-ok-container: #223026;
+  --md-on-ok-container: #A3BE8C;
+  --md-elevation: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+:root[data-ui-style="powerline"] body,
+:root[data-ui-style="powerline"] button,
+:root[data-ui-style="powerline"] input,
+:root[data-ui-style="powerline"] textarea {
+  font-family: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+}
+
+:root[data-ui-style="powerline"] .app-shell {
+  padding: 0;
+  gap: 0;
+  max-width: none;
+}
+
+:root[data-ui-style="powerline"] .top-bar {
+  background: #1A1D24;
+  border-bottom: 1px solid #2E3440;
+  padding: 0 8px 0 0;
+  gap: 0;
+  min-height: 36px;
+}
+
+:root[data-ui-style="powerline"] .brand-mark {
+  display: none;
+}
+
+:root[data-ui-style="powerline"] .brand-group {
+  background: #5E81AC;
+  color: #ECEFF4;
+  height: 36px;
+  padding: 0 18px 0 14px;
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 0 100%);
+}
+
+:root[data-ui-style="powerline"] .app-title {
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="powerline"] .toolbar-controls {
+  gap: 0;
+  flex: 1;
+}
+
+:root[data-ui-style="powerline"] .tonal-chip,
+:root[data-ui-style="powerline"] .outlined-chip,
+:root[data-ui-style="powerline"] .primary-cta,
+:root[data-ui-style="powerline"] .icon-btn,
+:root[data-ui-style="powerline"] .tonal-btn,
+:root[data-ui-style="powerline"] .text-btn,
+:root[data-ui-style="powerline"] .danger-outlined-btn,
+:root[data-ui-style="powerline"] .filter-chip,
+:root[data-ui-style="powerline"] .preset-chip,
+:root[data-ui-style="powerline"] .search-input,
+:root[data-ui-style="powerline"] .hook-textarea,
+:root[data-ui-style="powerline"] .popover-menu,
+:root[data-ui-style="powerline"] .popover-row,
+:root[data-ui-style="powerline"] .m3-dialog,
+:root[data-ui-style="powerline"] .theme-pills,
+:root[data-ui-style="powerline"] .ngrok-settings-box,
+:root[data-ui-style="powerline"] .ngrok-input,
+:root[data-ui-style="powerline"] .live-url-bar,
+:root[data-ui-style="powerline"] .live-url-badge,
+:root[data-ui-style="powerline"] .error-banner,
+:root[data-ui-style="powerline"] .status-strip,
+:root[data-ui-style="powerline"] .grants-strip,
+:root[data-ui-style="powerline"] .skill-code-view {
+  border-radius: 0px;
+}
+
+:root[data-ui-style="powerline"] .tonal-chip {
+  height: 36px;
+  background: #3B4252;
+  color: #E5E9F0;
+  border: none;
+  padding: 0 20px 0 18px;
+  margin-left: -8px;
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 0 100%, 10px 50%);
+}
+
+:root[data-ui-style="powerline"] .outlined-chip {
+  height: 36px;
+  background: #434C5E;
+  color: #EBCB8B;
+  border: none;
+  padding: 0 20px 0 18px;
+  margin-left: -8px;
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 0 100%, 10px 50%);
+}
+
+:root[data-ui-style="powerline"] .outlined-chip.active-warn {
+  background: #5E3439;
+  color: #ECEFF4;
+}
+
+:root[data-ui-style="powerline"] .primary-cta {
+  height: 36px;
+  background: #2E3440;
+  color: #88C0D0;
+  border: none;
+  padding: 0 18px;
+  margin-left: -8px;
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 50%, calc(100% - 10px) 100%, 0 100%, 10px 50%);
+}
+
+:root[data-ui-style="powerline"] .primary-cta.is-live {
+  background: #223026;
+  color: #A3BE8C;
+}
+
+:root[data-ui-style="powerline"] .tonal-chip svg,
+:root[data-ui-style="powerline"] .outlined-chip svg,
+:root[data-ui-style="powerline"] .seg-btn svg {
+  display: none;
+}
+
+:root[data-ui-style="powerline"] #settings-btn {
+  margin-left: auto;
+  height: 34px;
+  width: 34px;
+}
+
+:root[data-ui-style="powerline"] .live-url-bar,
+:root[data-ui-style="powerline"] .error-banner,
+:root[data-ui-style="powerline"] .status-strip,
+:root[data-ui-style="powerline"] .grants-strip,
+:root[data-ui-style="powerline"] .approval-section {
+  margin: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  padding: 6px 14px;
+}
+
+:root[data-ui-style="powerline"] .security-section {
+  background: #181B21;
+  border: none;
+  border-bottom: 1px solid #2E3440;
+  border-radius: 0px;
+  padding: 6px 14px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+:root[data-ui-style="powerline"] .segmented-group {
+  border-radius: 0px;
+  border: 1px solid #2E3440;
+  width: auto;
+}
+
+:root[data-ui-style="powerline"] .seg-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="powerline"] .seg-btn[aria-checked="true"] {
+  background: #88C0D0;
+  color: #14161A;
+}
+
+:root[data-ui-style="powerline"] .security-caption {
+  margin: 0;
+  font-size: 12px;
+}
+
+:root[data-ui-style="powerline"] .content-card {
+  background: transparent;
+  border: none;
+  border-radius: 0px;
+  padding: 0;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+:root[data-ui-style="powerline"] .tab-panel {
+  order: 1;
+  padding: 10px 14px;
+  flex: 1;
+  overflow-y: auto;
+}
+
+/* tmux-style bottom window bar */
+:root[data-ui-style="powerline"] .tab-header {
+  order: 2;
+  background: #1E222A;
+  border-top: 1px solid #2E3440;
+  border-bottom: none;
+  padding: 0 10px 0 0;
+  min-height: 32px;
+}
+
+:root[data-ui-style="powerline"] .tab-bar {
+  gap: 0;
+}
+
+:root[data-ui-style="powerline"] .tab-bar::before {
+  content: "[pi-mcp]";
+  display: inline-flex;
+  align-items: center;
+  padding: 0 12px;
+  color: #EBCB8B;
+  font-weight: 700;
+  font-size: 12px;
+}
+
+:root[data-ui-style="powerline"] .tab-btn {
+  border-radius: 0px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12px;
+  color: #8F9BB3;
+  background: transparent;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="powerline"] .tab-btn.active {
+  background: #88C0D0;
+  color: #14161A;
+  font-weight: 700;
+}
+
+:root[data-ui-style="powerline"] .tab-btn.active::after {
+  content: "*";
+  margin-left: 2px;
+}
+
+:root[data-ui-style="powerline"] .tab-btn.active .count-tag {
+  background: rgba(20, 22, 26, 0.18);
+  color: #14161A;
+}
+
+:root[data-ui-style="powerline"] .activity-row {
+  background: transparent;
+  border-radius: 0px;
+  padding: 6px 4px;
+  border-bottom: 1px solid #1E222A;
+}
+
+:root[data-ui-style="powerline"] .activity-row summary::before {
+  content: "\276F";
+  color: #81A1C1;
+  font-weight: 700;
+  margin-right: 2px;
+  flex-shrink: 0;
+}
+
+:root[data-ui-style="powerline"] .act-tool {
+  background: transparent;
+  border-radius: 0px;
+  padding: 0;
+  color: #88C0D0;
+}
+
+:root[data-ui-style="powerline"] .outcome-badge {
+  border-radius: 0px;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="powerline"] .approval-card {
+  background: #232018;
+  border: 1px solid #EBCB8B;
+  border-radius: 0px;
+}
+
+:root[data-ui-style="powerline"] .skill-row {
+  background: #1A1D24;
+  border: 1px solid #2E3440;
+  border-radius: 0px;
 }

@@ -21,6 +21,7 @@ import type {
   ThemeMode,
   TunnelProvider,
   TunnelState,
+  UiStyle,
 } from "../shared/types";
 import { Config } from "./config";
 import { FlightRecorder } from "./flight_recorder";
@@ -84,6 +85,7 @@ function buildState(): MediatorState {
     includeGlobalAgentsSkills: config.includeGlobalAgentsSkills,
     autoStartFunnel: config.autoStartFunnel,
     theme: config.theme,
+    uiStyle: config.uiStyle,
     resolvedDark: nativeTheme.shouldUseDarkColors,
     tunnelState,
     tunnelProvider: config.tunnelProvider,
@@ -464,6 +466,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle("pi:setTheme", (_e, theme: ThemeMode) => {
     config.setTheme(theme);
     nativeTheme.themeSource = theme;
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setUiStyle", (_e, style: UiStyle) => {
+    const valid: UiStyle[] = ["material", "swiss-cli", "powerline"];
+    config.setUiStyle(valid.includes(style) ? style : "material");
     emitState();
     return buildState();
   });

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { InstructionsConfig, SecurityMode, ThemeMode, TunnelProvider } from "../shared/types";
+import type { InstructionsConfig, SecurityMode, ThemeMode, TunnelProvider, UiStyle } from "../shared/types";
 
 export interface MediatorConfigOptions {
   host?: string;
@@ -20,6 +20,7 @@ export interface MediatorConfigOptions {
   ngrokAuthToken?: string;
   ngrokDomain?: string;
   theme?: ThemeMode;
+  uiStyle?: UiStyle;
 }
 
 interface StoredCredentials {
@@ -45,6 +46,7 @@ interface StoredPrefs {
   tunnelProvider?: TunnelProvider;
   ngrokDomain?: string;
   theme?: ThemeMode;
+  uiStyle?: UiStyle;
 }
 
 function sanitizeDomain(raw: string): string {
@@ -91,6 +93,7 @@ export class Config {
   public autoStartFunnel: boolean;
   public tunnelProvider: TunnelProvider;
   public theme: ThemeMode;
+  public uiStyle: UiStyle;
   public recentWorkspaces: string[] = [];
   public pinnedWorkspaces: string[] = [];
   public rememberWorkspaceBoundary = true;
@@ -145,6 +148,9 @@ export class Config {
     this.tunnelProvider = validProviders.includes(candidateProvider) ? candidateProvider : "auto";
     this.ngrokDomain = sanitizeDomain(opts.ngrokDomain ?? process.env.NGROK_DOMAIN ?? prefs.ngrokDomain ?? "");
     this.theme = opts.theme ?? prefs.theme ?? "system";
+    const validUiStyles: UiStyle[] = ["material", "swiss-cli", "powerline"];
+    const candidateUiStyle = opts.uiStyle ?? prefs.uiStyle ?? "material";
+    this.uiStyle = validUiStyles.includes(candidateUiStyle) ? candidateUiStyle : "material";
     this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
     this.workspaceBoundaries =
       prefs.workspaceBoundaries && typeof prefs.workspaceBoundaries === "object"
@@ -261,6 +267,7 @@ export class Config {
       tunnelProvider: this.tunnelProvider,
       ngrokDomain: this.ngrokDomain,
       theme: this.theme,
+      uiStyle: this.uiStyle,
     };
     atomicWriteJson(this.prefsPath, payload);
   }
@@ -459,6 +466,11 @@ export class Config {
 
   public setTheme(theme: ThemeMode): void {
     this.theme = theme;
+    this._savePrefs();
+  }
+
+  public setUiStyle(style: UiStyle): void {
+    this.uiStyle = style;
     this._savePrefs();
   }
 }
