@@ -14,7 +14,7 @@ import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
 import { getWindowsEnv } from "../src/main/tools";
-import { extractTunnelUrl, findSshCli, TunnelManager } from "../src/main/tunnel";
+import { extractTunnelUrl, findSshCli, probeTunnelHealth, TunnelManager } from "../src/main/tunnel";
 
 function makeMinimalPng(width = 8, height = 8): Buffer {
   const raw = Buffer.alloc((width * 3 + 1) * height, 0x40);
@@ -1444,17 +1444,48 @@ test("Session hardening: PYTHONUTF8 env, PS here-string rule, explicit powershel
 });
 
 test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and provider persistence", async () => {
-  // 1. Cloudflare Quick Tunnel URL extraction
+  // 1. Cloudflare Quick Tunnel URL extraction (ignores api.trycloudflare.com)
   const cfLog =
+    "2026-12-20T04:00:00Z INF Requesting https://api.trycloudflare.com/tunnel\n" +
     "2026-12-20T04:00:00Z INF +----------------------------------------------------------------+\n" +
     "2026-12-20T04:00:00Z INF |  https://alpha-beta-gamma-123.trycloudflare.com                |\n";
   assert.equal(extractTunnelUrl(cfLog, "cloudflare"), "https://alpha-beta-gamma-123.trycloudflare.com");
+  assert.equal(extractTunnelUrl("https://api.trycloudflare.com only", "cloudflare"), null);
   assert.equal(extractTunnelUrl("no url here", "cloudflare"), null);
 
-  // 2. SSH localhost.run URL extraction
-  const sshLog = "a1b2c3.lhr.life tunneled with tls termination, https://a1b2c3.lhr.life\n";
-  assert.equal(extractTunnelUrl(sshLog, "ssh"), "https://a1b2c3.lhr.life");
-  assert.equal(extractTunnelUrl("https://demo-site.localhost.run ready", "ssh"), "https://demo-site.localhost.run");
+  // 2. SSH URL extraction ignores admin.localhost.run & dashboard.pinggy.io, matches .app.lhr.life & pinggy-free.link
+  const sshLog =
+    "To set up and manage custom domains go to https://admin.localhost.run/\n" +
+    "97a02ed90c626e.app.lhr.life tunneled with tls termination, https://97a02ed90c626e.app.lhr.life\n";
+  assert.equal(extractTunnelUrl(sshLog, "ssh"), "https://97a02ed90c626e.app.lhr.life");
+  assert.equal(extractTunnelUrl("visit https://admin.localhost.run/ for docs", "ssh"), null);
+  const pinggyLog =
+    "Upgrade to Pinggy Pro https://dashboard.pinggy.io\nhttps://cyuoy-103-130-18-229.run.pinggy-free.link\n";
+  assert.equal(extractTunnelUrl(pinggyLog, "ssh"), "https://cyuoy-103-130-18-229.run.pinggy-free.link");
+
+  // 2b. Health probe rejects Cloudflare Error 1033 (HTTP 530) and accepts JSON {"status":"ok"}
+  const mockSrv = http.createServer((req, res) => {
+    if (req.url === "/health" && mockSrvMode === "1033") {
+      res.writeHead(530, { "Content-Type": "text/html" });
+      res.end("<html>Error 1033 Argo Tunnel error</html>");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok" }));
+  });
+  let mockSrvMode: "1033" | "ok" = "1033";
+  await new Promise<void>((r) => mockSrv.listen(0, "127.0.0.1", () => r()));
+  const mockPort = (mockSrv.address() as net.AddressInfo).port;
+  try {
+    const badProbe = await probeTunnelHealth(`http://127.0.0.1:${mockPort}`, 2000);
+    assert.equal(badProbe.ok, false);
+    assert.match(badProbe.detail, /1033/);
+    mockSrvMode = "ok";
+    const okProbe = await probeTunnelHealth(`http://127.0.0.1:${mockPort}`, 2000);
+    assert.equal(okProbe.ok, true);
+  } finally {
+    await new Promise<void>((r) => mockSrv.close(() => r()));
+  }
 
   // 3. Built-in SSH discovery works on Windows 10/11
   if (process.platform === "win32") {
