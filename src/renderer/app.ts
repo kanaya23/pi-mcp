@@ -68,6 +68,7 @@ const el = {
   settingsBtn: document.getElementById("settings-btn") as HTMLButtonElement,
   errorBanner: document.getElementById("error-banner") as HTMLDivElement,
   errorBannerText: document.getElementById("error-banner-text") as HTMLSpanElement,
+  errorSshBtn: document.getElementById("error-ssh-btn") as HTMLButtonElement,
   errorRetryBtn: document.getElementById("error-retry-btn") as HTMLButtonElement,
   liveUrlBar: document.getElementById("live-url-bar") as HTMLDivElement,
   liveUrlProvider: document.getElementById("live-url-provider") as HTMLSpanElement,
@@ -780,8 +781,10 @@ function render(state: MediatorState): void {
   if (state.tunnelState === "error" && state.tunnelError) {
     el.errorBanner.hidden = false;
     el.errorBannerText.textContent = state.tunnelError;
+    el.errorSshBtn.hidden = state.tunnelProvider === "ssh";
   } else {
     el.errorBanner.hidden = true;
+    el.errorSshBtn.hidden = true;
   }
 
   if (state.tunnelState === "live" && state.publicUrl) {
@@ -902,6 +905,11 @@ el.funnelBtn.addEventListener("click", async () => {
   } else {
     render(await window.piMcp.startFunnel());
   }
+});
+
+el.errorSshBtn.addEventListener("click", async () => {
+  await window.piMcp.setTunnelProvider("ssh");
+  render(await window.piMcp.startFunnel());
 });
 
 el.errorRetryBtn.addEventListener("click", async () => {

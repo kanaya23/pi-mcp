@@ -14,7 +14,7 @@ import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
 import { getWindowsEnv } from "../src/main/tools";
-import { extractTunnelUrl, findSshCli, probeTunnelHealth, TunnelManager } from "../src/main/tunnel";
+import { checkTcpReachable, extractTunnelUrl, findSshCli, probeTunnelHealth, TunnelManager } from "../src/main/tunnel";
 
 function makeMinimalPng(width = 8, height = 8): Buffer {
   const raw = Buffer.alloc((width * 3 + 1) * height, 0x40);
@@ -1483,9 +1483,11 @@ test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and pr
     mockSrvMode = "ok";
     const okProbe = await probeTunnelHealth(`http://127.0.0.1:${mockPort}`, 2000);
     assert.equal(okProbe.ok, true);
+    assert.equal(await checkTcpReachable("127.0.0.1", mockPort, 1500), true);
   } finally {
     await new Promise<void>((r) => mockSrv.close(() => r()));
   }
+  assert.equal(await checkTcpReachable("127.0.0.1", mockPort, 800), false);
 
   // 3. Built-in SSH discovery works on Windows 10/11
   if (process.platform === "win32") {

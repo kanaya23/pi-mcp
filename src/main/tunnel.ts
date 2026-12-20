@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import path from "node:path";
 import type { ActiveTunnelProvider, TunnelProvider } from "../shared/types";
 import { TailscaleManager } from "./tailscale";
@@ -104,6 +105,34 @@ export function probeTunnelHealth(baseUrl: string, timeoutMs = 8_000): Promise<H
       resolve({ ok: false, status: 0, detail: err.message });
     });
   });
+}
+
+export function checkTcpReachable(host: string, port: number, timeoutMs = 2_500): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const sock = net.createConnection({ host, port });
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.on("connect", () => finish(true));
+    sock.on("error", () => finish(false));
+  });
+}
+
+async function isCloudflareEdgeReachable(): Promise<boolean> {
+  const results = await Promise.all([
+    checkTcpReachable("region1.v2.argotunnel.com", 7844, 2_500),
+    checkTcpReachable("region2.v2.argotunnel.com", 7844, 2_500),
+  ]);
+  return results.some(Boolean);
 }
 
 function findOnPath(names: string[]): string | null {
@@ -373,7 +402,7 @@ export class TunnelManager {
         if (this.activeChild === child) this.activeChild = null;
         terminateChild(child);
         const reason = foundUrl && !registered
-          ? `got URL ${foundUrl} but edge connector never registered (Error 1033 risk)`
+          ? `edge connector never registered (Error 1033: outbound TCP 7844 likely blocked on this network). Use SSH (443) or Auto mode`
           : `timed out waiting for tunnel URL (${Math.round(timeoutMs / 1000)}s)`;
         reject(new Error(`${label}: ${reason}.`));
       }, timeoutMs);
@@ -437,7 +466,7 @@ export class TunnelManager {
     onUnexpectedExit?: (code: number | null) => void,
   ): Promise<TunnelStartResult> {
     const exe = await ensureCloudflaredCli(this.dataDir, onProgress);
-    onProgress?.("Connecting Cloudflare quick tunnel (TCP 443)...");
+    onProgress?.("Connecting Cloudflare quick tunnel (TCP 7844)...");
     const args = [
       "tunnel",
       "--url",
@@ -453,7 +482,7 @@ export class TunnelManager {
       args,
       "cloudflare",
       "Cloudflare",
-      30_000,
+      15_000,
       true,
       onProgress,
       onUnexpectedExit,
@@ -534,6 +563,8 @@ export class TunnelManager {
           "-o",
           "UserKnownHostsFile=NUL",
           "-o",
+          "BatchMode=yes",
+          "-o",
           "ServerAliveInterval=30",
           "-o",
           "ServerAliveCountMax=3",
@@ -562,6 +593,8 @@ export class TunnelManager {
           "StrictHostKeyChecking=no",
           "-o",
           "UserKnownHostsFile=NUL",
+          "-o",
+          "BatchMode=yes",
           "-o",
           "ServerAliveInterval=30",
           "-o",
@@ -616,7 +649,7 @@ export class TunnelManager {
       return this._startSsh(localPort, onProgress, (code) => onUnexpectedExit?.("ssh", code));
     }
 
-    // auto: Tailscale (if installed + signed in) -> Cloudflare Quick Tunnel (http2 + health probe) -> SSH (pinggy:443 -> localhost.run)
+    // auto: Tailscale (if signed in) -> Cloudflare (only if TCP 7844 reachable) -> SSH (pinggy:443 -> localhost.run)
     const errors: string[] = [];
     if (await this.tailscale.hasActiveLogin()) {
       try {
@@ -626,10 +659,16 @@ export class TunnelManager {
       }
     }
 
-    try {
-      return await this._startCloudflare(localPort, onProgress, (code) => onUnexpectedExit?.("cloudflare", code));
-    } catch (err) {
-      errors.push(`Cloudflare: ${err instanceof Error ? err.message : String(err)}`);
+    onProgress?.("Checking Cloudflare edge reachability (TCP 7844)...");
+    const cfEdgeOpen = await isCloudflareEdgeReachable();
+    if (cfEdgeOpen) {
+      try {
+        return await this._startCloudflare(localPort, onProgress, (code) => onUnexpectedExit?.("cloudflare", code));
+      } catch (err) {
+        errors.push(`Cloudflare: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      errors.push("Cloudflare: TCP 7844 blocked on this network, switching to SSH (443)");
     }
 
     try {
