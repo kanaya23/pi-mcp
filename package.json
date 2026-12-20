@@ -12,7 +12,7 @@
     "build": "npm run build:main && npm run build:renderer && npm run build:assets",
     "start": "npm run build && electron .",
     "test": "tsc -p tsconfig.test.json && node --test out-test/tests/*.test.js",
-    "dist": "npm run build && electron-builder --win portable dir"
+    "dist": "npm run build && electron-builder --win portable"
   },
   "keywords": [
     "mcp",
@@ -43,11 +43,9 @@
     ],
     "win": {
       "target": [
-        "portable",
-        "dir"
+        "portable"
       ],
-      "icon": "assets/icon.ico",
-      "signAndEditExecutable": false
+      "icon": "assets/icon.ico"
     },
     "portable": {
       "artifactName": "Pi-MCP.exe"
