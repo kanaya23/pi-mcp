@@ -185,7 +185,7 @@ export class SkillRegistry {
   }
 
   public findSkill(rawName: string): SkillSummary | undefined {
-    const clean = rawName.trim().replace(/^\/+/, "").toLowerCase();
+    const clean = rawName.trim().replace(/^skill:\s*/i, "").replace(/^\/+/, "").toLowerCase();
     return this.skillsByKey.get(clean);
   }
 
@@ -347,7 +347,7 @@ export class SkillRegistry {
         "",
         "## Operating Rules",
         "1. Prefer CLI tools executed via `bash` (e.g. `web-xray`, `ce`, `rg`, `git`, `wt`, `reac`, `sa`, `fleditor`) over slow sequential calls whenever a CLI skill applies.",
-        "2. When the user invokes `/<skill>` or a task matches a registered skill below, call `skill(name=\"<skill>\")` first to load its exact CLI instructions before executing commands.",
+        "2. When the user invokes `skill:/<skill>` or `/<skill>` or a task matches a registered skill below, call `skill(name=\"<skill>\")` first to load its exact CLI instructions before executing commands.",
         "3. Use `read`, `find`, and `grep` for inspecting workspace files; prefer `read` + `edit` (including multi-hunk `edits: [...]`) over rewriting whole files with `write`.",
         "4. Under `turbo-guarded` or `request-review`, mutating or destructive actions may pause for user approval in the Pi-MCP Mediator window. If denied, respect the denial and note any feedback.",
         "5. Avoid slow sequential loops: use `parallel` to run independent `read`, `find`, `grep`, `skill`, or `bash` calls concurrently, or pass `commands: [...]` to `bash`. Single long `bash` commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task(action='wait'|'status'|'kill')`; pass `elevated: true` on `bash` when UAC Admin rights are needed.",

@@ -463,7 +463,7 @@ test("Skills tool & MCP prompts serve jailed skill docs and block traversal", as
 
     await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 2, sid);
 
-    // Skill tool works with leading slash and reads outside workspace root even while jailed
+    // Skill tool works with leading slash, skill:/ prefix, and reads outside workspace root even while jailed
     const sk = await rpc(
       h.port,
       token,
@@ -476,6 +476,18 @@ test("Skills tool & MCP prompts serve jailed skill docs and block traversal", as
     assert.equal(Boolean(skRes.isError), false);
     assert.match(skRes.content[0].text, /Run `web-xray xray`/);
     assert.match(skRes.content[0].text, /references\/flags\.md/);
+
+    const skPrefixed = await rpc(
+      h.port,
+      token,
+      "tools/call",
+      { name: "skill", arguments: { name: "skill:/web-xray" } },
+      31,
+      sid,
+    );
+    const skPrefixedRes = skPrefixed.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(Boolean(skPrefixedRes.isError), false);
+    assert.match(skPrefixedRes.content[0].text, /Run `web-xray xray`/);
 
     // Reference file inside skill directory works
     const ref = await rpc(

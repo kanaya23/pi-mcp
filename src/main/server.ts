@@ -28,7 +28,7 @@ function summarizeArgs(toolName: string, args: Record<string, unknown>): string 
     const count = Array.isArray(args.calls) ? args.calls.length : 0;
     return `${count} parallel calls`;
   }
-  if (toolName === "skill") return `/${String(args.name ?? "").replace(/^\/+/, "")}`;
+  if (toolName === "skill") return `/${String(args.name ?? "").replace(/^skill:\s*/i, "").replace(/^\/+/, "")}`;
   if (toolName === "task") return `${String(args.action ?? "list")}${args.id ? ` ${String(args.id)}` : ""}`;
   if (toolName === "establish") return "Initialize AGY context & skills";
   if (args.path) return String(args.path);

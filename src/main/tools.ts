@@ -748,7 +748,7 @@ export class PiToolset {
           properties: {
             name: {
               type: "string",
-              description: "Skill name (with or without leading '/', e.g. 'web-xray' or '/cheat-engine').",
+              description: "Skill name (with or without 'skill:/' or leading '/', e.g. 'web-xray', '/cheat-engine', or 'skill:/web-xray').",
             },
             reference_path: {
               type: "string",

@@ -535,7 +535,7 @@ function renderSkills(skills: SkillSummary[], mutedSkills: string[]): void {
   const activeCount = skills.filter((s) => !mutedSet.has(s.name.toLowerCase())).length;
   el.skillsCount.textContent = String(activeCount);
 
-  const q = skillFilter.trim().toLowerCase().replace(/^\/+/, "");
+  const q = skillFilter.trim().toLowerCase().replace(/^(?:skill:\s*)?\/+/, "");
   const filtered = q
     ? skills.filter(
         (s) =>
@@ -583,13 +583,13 @@ function renderSkills(skills: SkillSummary[], mutedSkills: string[]): void {
     mainBtn.addEventListener("click", async () => {
       const doc = await window.piMcp.readSkillDocument(s.name);
       if (!doc) return;
-      currentModalSkillCmd = `/${doc.name}`;
+      currentModalSkillCmd = `skill:/${doc.name}`;
       currentModalFilePath = doc.skillPath;
       el.skillDialogTitle.textContent = `/${doc.name}`;
       el.skillDialogMeta.textContent = `${doc.source} | ${doc.skillPath}`;
       el.skillDialogBody.textContent = doc.content;
       el.skillCopyCmdBtn.hidden = false;
-      el.skillCopyCmdBtn.textContent = `Copy /${doc.name}`;
+      el.skillCopyCmdBtn.textContent = `Copy skill:/${doc.name}`;
       el.skillOpenFileBtn.hidden = false;
       el.skillDialog.showModal();
     });
@@ -601,10 +601,10 @@ function renderSkills(skills: SkillSummary[], mutedSkills: string[]): void {
     copyBtn.type = "button";
     copyBtn.className = "compact-pill-btn";
     copyBtn.textContent = "Copy";
-    copyBtn.title = `Copy /${s.name}`;
+    copyBtn.title = `Copy skill:/${s.name}`;
     copyBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      await window.piMcp.copyText(`/${s.name}`);
+      await window.piMcp.copyText(`skill:/${s.name}`);
       flashButtonLabel(copyBtn, "Copied");
     });
 
