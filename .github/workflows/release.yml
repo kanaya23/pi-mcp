@@ -1,0 +1,92 @@
+name: Build & Release Portable Pi-MCP (Windows + Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional, e.g. v2.4.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            dist_cmd: npm run dist:win
+            artifact_name: pi-mcp-windows
+            artifact_paths: |
+              dist/Pi-MCP.exe
+          - os: ubuntu-latest
+            dist_cmd: npm run dist:linux
+            artifact_name: pi-mcp-linux
+            artifact_paths: |
+              dist/*.AppImage
+              dist/*.deb
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build portable package
+        run: ${{ matrix.dist_cmd }}
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_paths }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG_NAME" -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber -R "$GH_REPO"
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              -R "$GH_REPO" \
+              --title "Pi-MCP Mediator $TAG_NAME (Windows + Linux Portable)" \
+              --generate-notes
+          fi

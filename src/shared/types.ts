@@ -85,6 +85,7 @@ export interface RunningTaskSummary {
 }
 
 export interface MediatorState {
+  platform: NodeJS.Platform;
   rootDir: string;
   recentWorkspaces: string[];
   pinnedWorkspaces: string[];

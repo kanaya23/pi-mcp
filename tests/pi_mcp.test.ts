@@ -13,7 +13,7 @@ import { FlightRecorder } from "../src/main/flight_recorder";
 import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src/main/security";
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
-import { getWindowsEnv } from "../src/main/tools";
+import { getLinuxEnv, getWindowsEnv } from "../src/main/tools";
 import {
   checkTcpReachable,
   detectNgrokFatalError,
@@ -735,7 +735,8 @@ test("Core tools (read, find, grep, write, edit, bash &&/||, screenshot) and soc
   }
 });
 
-test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and parallel execution", async () => {
+test("Cross-platform shell routing, POSIX pipes, and parallel execution", async () => {
+  const isWin = process.platform === "win32";
   const h = await createHarness({ securityMode: "turbo-guarded" });
   try {
     const token = h.config.bearerToken;
@@ -743,13 +744,15 @@ test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and par
     const sid = String(init.headers["mcp-session-id"]);
     await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 2, sid);
 
-    // 1. Multiline PowerShell script with variables & quotes (executed via UTF-8 BOM .ps1)
-    const psMultiline = `$target = "${h.rootDir}"\n$items = Get-ChildItem -LiteralPath $target -Force | Select-Object -First 3\n$items.Name`;
+    // 1. Multiline native script with variables & quotes
+    const multiCmd = isWin
+      ? `$target = "${h.rootDir}"\n$items = Get-ChildItem -LiteralPath $target -Force | Select-Object -First 3\n$items.Name`
+      : `target="${h.rootDir}"\nls -A "$target" | head -n 5`;
     const psRes = await rpc(
       h.port,
       token,
       "tools/call",
-      { name: "bash", arguments: { command: psMultiline } },
+      { name: "bash", arguments: { command: multiCmd } },
       3,
       sid,
     );
@@ -757,7 +760,7 @@ test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and par
     const psTxt = (psRes.json.result as { content: Array<{ text: string }> }).content[0].text;
     assert.match(psTxt, /AGENTS\.md/);
 
-    // 2. POSIX pipeline (ls -la | head -n 3) routed cleanly to Git Bash on Windows
+    // 2. POSIX pipeline (ls -la | head -n 3)
     const posixRes = await rpc(
       h.port,
       token,
@@ -768,12 +771,13 @@ test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and par
     );
     assert.equal(Boolean((posixRes.json.result as { isError?: boolean }).isError), false);
 
-    // 3. CMD command (dir /b && echo CMD_OK)
+    // 3. Chained command (CMD on Windows, Bash on Linux)
+    const chainCmd = isWin ? "dir /b && echo CMD_OK" : "ls -1 && echo CMD_OK";
     const cmdRes = await rpc(
       h.port,
       token,
       "tools/call",
-      { name: "bash", arguments: { command: "dir /b && echo CMD_OK" } },
+      { name: "bash", arguments: { command: chainCmd } },
       5,
       sid,
     );
@@ -801,6 +805,8 @@ test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and par
     assert.match(parBashTxt, /gamma_3/);
 
     // 5. Native `parallel` tool executes read/find/bash concurrently AND still enforces turbo-guarded!
+    const sleep1 = isWin ? "Start-Sleep -Milliseconds 250; echo slp1" : "sleep 0.25 && echo slp1";
+    const sleep2 = isWin ? "Start-Sleep -Milliseconds 250; echo slp2" : "sleep 0.25 && echo slp2";
     const parStart = Date.now();
     const parTool = await rpc(
       h.port,
@@ -812,8 +818,8 @@ test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and par
           calls: [
             { name: "read", arguments: { path: "AGENTS.md" } },
             { name: "find", arguments: { pattern: "*.md" } },
-            { name: "bash", arguments: { command: "Start-Sleep -Milliseconds 250; echo slp1" } },
-            { name: "bash", arguments: { command: "Start-Sleep -Milliseconds 250; echo slp2" } },
+            { name: "bash", arguments: { command: sleep1 } },
+            { name: "bash", arguments: { command: sleep2 } },
           ],
         },
       },
@@ -870,12 +876,13 @@ test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and par
     assert.equal(Boolean(batchArr[0].result.isError), false);
     assert.equal(Boolean(batchArr[1].result.isError), false);
 
-    // 8. Chained CMD directory listing (`echo ok && dir /a /o-s`)
+    // 8. Chained directory listing
+    const listCmd = isWin ? `echo ok && dir /a /o-s "${h.rootDir}"` : `echo ok && ls -la "${h.rootDir}"`;
     const dirRes = await rpc(
       h.port,
       token,
       "tools/call",
-      { name: "bash", arguments: { command: `echo ok && dir /a /o-s "${h.rootDir}"` } },
+      { name: "bash", arguments: { command: listCmd } },
       103,
       sid,
     );
@@ -887,23 +894,41 @@ test("Stronger Windows shell routing (PowerShell .ps1, POSIX pipes, CMD) and par
   }
 });
 
-test("Windows Explorer 'Path' casing preserves System32/PowerShell and resolves full shell executables", () => {
-  const explorerLikeEnv: NodeJS.ProcessEnv = {
-    SystemRoot: process.env.SystemRoot || "C:\\Windows",
-    ComSpec: process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
-    Path: process.env.PATH || "C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
-  };
-  const merged = getWindowsEnv(explorerLikeEnv);
-  assert.ok(merged.PATH, "Expected canonical PATH key");
-  assert.equal("Path" in merged, false, "Duplicate Path key must be normalized to PATH");
-  const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'ENV_OK'"], {
-    env: merged,
-    encoding: "utf-8",
-    timeout: 5000,
-  });
-  assert.equal(res.error, undefined, `Expected powershell spawn to succeed, got: ${res.error?.message}`);
-  assert.equal(res.status, 0);
-  assert.match(res.stdout, /ENV_OK/);
+test(
+  "Windows Explorer 'Path' casing preserves System32/PowerShell and resolves full shell executables",
+  { skip: process.platform !== "win32" },
+  () => {
+    const explorerLikeEnv: NodeJS.ProcessEnv = {
+      SystemRoot: process.env.SystemRoot || "C:\\Windows",
+      ComSpec: process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
+      Path: process.env.PATH || "C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
+    };
+    const merged = getWindowsEnv(explorerLikeEnv);
+    assert.ok(merged.PATH, "Expected canonical PATH key");
+    assert.equal("Path" in merged, false, "Duplicate Path key must be normalized to PATH");
+    const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'ENV_OK'"], {
+      env: merged,
+      encoding: "utf-8",
+      timeout: 5000,
+    });
+    assert.equal(res.error, undefined, `Expected powershell spawn to succeed, got: ${res.error?.message}`);
+    assert.equal(res.status, 0);
+    assert.match(res.stdout, /ENV_OK/);
+  },
+);
+
+test("Linux environment helper sets UTF-8 defaults and Linux destructive guards trigger accurately", () => {
+  const linuxEnv = getLinuxEnv({ PATH: "/usr/bin" });
+  assert.equal(linuxEnv.PYTHONUTF8, "1");
+  assert.equal(linuxEnv.PYTHONIOENCODING, "utf-8");
+  assert.equal(linuxEnv.LANG, "C.UTF-8");
+
+  assert.ok(detectDestructiveBash("dd if=/dev/zero of=/dev/sda bs=1M"));
+  assert.ok(detectDestructiveBash("mkfs.ext4 /dev/sdb1"));
+  assert.ok(detectDestructiveBash("pkexec bash -c 'id'"));
+  assert.ok(detectDestructiveBash("systemctl stop sshd"));
+  assert.ok(detectDestructiveBash("chmod -R 777 /etc"));
+  assert.equal(detectDestructiveBash("ls -la /tmp && echo ok"), null);
 });
 
 test("Security guard false-positives fixed, elevated UAC gated, and session-scoped folder/file approvals", async () => {
@@ -934,7 +959,12 @@ test("Security guard false-positives fixed, elevated UAC gated, and session-scop
       "tools/call",
       {
         name: "bash",
-        arguments: { command: "Write-Output 'ok --format csv' | Format-List" },
+        arguments: {
+          command:
+            process.platform === "win32"
+              ? "Write-Output 'ok --format csv' | Format-List"
+              : "echo 'ok --format csv'",
+        },
       },
       3,
       sid,
@@ -1073,7 +1103,8 @@ test("Multi-hunk atomic edit, drive-root write safety, POSIX heredoc via PowerSh
     assert.equal(Boolean((okMulti.json.result as { isError?: boolean }).isError), false);
     assert.equal(fs.readFileSync(targetFile, "utf-8"), "ONE\ntwo\nTHREE\nfour\n");
 
-    // 2. POSIX heredoc with Windows backslash string succeeds on first attempt even when shell='powershell'
+    // 2. POSIX heredoc succeeds on first attempt (even when shell='powershell' on Windows)
+    const pyBin = process.platform === "win32" ? "python" : "python3";
     const heredocRes = await rpc(
       h.port,
       token,
@@ -1082,7 +1113,7 @@ test("Multi-hunk atomic edit, drive-root write safety, POSIX heredoc via PowerSh
         name: "bash",
         arguments: {
           shell: "powershell",
-          command: "python - << 'EOF'\nval = 'F:\\\\'\nprint('HEREDOC_OK', repr(val))\nEOF",
+          command: `${pyBin} - << 'EOF'\nval = 'F:\\\\'\nprint('HEREDOC_OK', repr(val))\nEOF`,
         },
       },
       6,
@@ -1093,6 +1124,10 @@ test("Multi-hunk atomic edit, drive-root write safety, POSIX heredoc via PowerSh
     assert.match(heredocBody.content[0].text, /HEREDOC_OK/);
 
     // 3. Background task auto-transition via short wait_ms + task(wait/list/kill)
+    const bgCmd =
+      process.platform === "win32"
+        ? "Write-Output 'BG_START'; Start-Sleep -Milliseconds 1200; Write-Output 'BG_END'"
+        : "echo BG_START; sleep 1.2; echo BG_END";
     const bgRes = await rpc(
       h.port,
       token,
@@ -1100,7 +1135,7 @@ test("Multi-hunk atomic edit, drive-root write safety, POSIX heredoc via PowerSh
       {
         name: "bash",
         arguments: {
-          command: "Write-Output 'BG_START'; Start-Sleep -Milliseconds 1200; Write-Output 'BG_END'",
+          command: bgCmd,
           wait_ms: 250,
           timeout: 30,
         },
@@ -1145,7 +1180,7 @@ test("Multi-hunk atomic edit, drive-root write safety, POSIX heredoc via PowerSh
       {
         name: "bash",
         arguments: {
-          command: "Start-Sleep -Seconds 30",
+          command: process.platform === "win32" ? "Start-Sleep -Seconds 30" : "sleep 30",
           background: true,
         },
       },
@@ -1357,12 +1392,16 @@ test("Session hardening: PYTHONUTF8 env, PS here-string rule, explicit powershel
     const init = await rpc(h.port, token, "initialize", { protocolVersion: "2025-06-18" });
     const sid = String(init.headers["mcp-session-id"]);
 
-    // 2. establish() includes PowerShell 5.1 here-string guidance
+    // 2. establish() includes OS-appropriate shell guidance
     const est = await rpc(h.port, token, "tools/call", { name: "establish", arguments: {} }, 1, sid);
     const estText = (est.json.result as { content: Array<{ text: string }> }).content[0].text;
-    assert.match(estText, /@' \.\.\. '@ \| python -/);
+    if (process.platform === "win32") {
+      assert.match(estText, /@' \.\.\. '@ \| python -/);
+    } else {
+      assert.match(estText, /python3 - << 'EOF'/);
+    }
 
-    // 3a. Explicit shell='powershell' with plain && chain falls back to cmd and succeeds
+    // 3a. Explicit shell='powershell' with plain && chain succeeds (falls back to cmd on Win, bash on Linux)
     const chainOk = await rpc(
       h.port,
       token,
@@ -1376,28 +1415,36 @@ test("Session hardening: PYTHONUTF8 env, PS here-string rule, explicit powershel
     assert.match(chainOkBody.content[0].text, /ps_fb_1/);
     assert.match(chainOkBody.content[0].text, /ps_fb_2/);
 
-    // 3b. Explicit shell='powershell' with PowerShell cmdlet + && returns the ';' hint
-    const chainHint = await rpc(
-      h.port,
-      token,
-      "tools/call",
-      {
-        name: "bash",
-        arguments: { shell: "powershell", command: "Write-Output a && Write-Output b" },
-      },
-      3,
-      sid,
-    );
-    const chainHintBody = chainHint.json.result as { isError?: boolean; content: Array<{ text: string }> };
-    assert.equal(chainHintBody.isError, true);
-    assert.match(chainHintBody.content[0].text, /does not support `&&`/);
+    // 3b. On Windows, explicit shell='powershell' with PowerShell cmdlet + && returns the ';' hint
+    if (process.platform === "win32") {
+      const chainHint = await rpc(
+        h.port,
+        token,
+        "tools/call",
+        {
+          name: "bash",
+          arguments: { shell: "powershell", command: "Write-Output a && Write-Output b" },
+        },
+        3,
+        sid,
+      );
+      const chainHintBody = chainHint.json.result as { isError?: boolean; content: Array<{ text: string }> };
+      assert.equal(chainHintBody.isError, true);
+      assert.match(chainHintBody.content[0].text, /does not support `&&`/);
+    }
 
     // 4. Auto-backgrounded task emits 1-line active reminder on subsequent bash call until killed
     const autoBg = await rpc(
       h.port,
       token,
       "tools/call",
-      { name: "bash", arguments: { command: "Start-Sleep -Seconds 30", wait_ms: 250 } },
+      {
+        name: "bash",
+        arguments: {
+          command: process.platform === "win32" ? "Start-Sleep -Seconds 30" : "sleep 30",
+          wait_ms: 250,
+        },
+      },
       4,
       sid,
     );

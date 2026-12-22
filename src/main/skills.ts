@@ -113,6 +113,27 @@ function collectSkillDir(containerDir: string, source: SkillSource, out: SkillSu
   }
 }
 
+function getOsDisplayLabel(): string {
+  if (process.platform === "win32") {
+    return `Windows (${process.arch})`;
+  }
+  if (process.platform === "darwin") {
+    return `macOS (${process.arch})`;
+  }
+  try {
+    if (fs.existsSync("/etc/os-release")) {
+      const osRel = fs.readFileSync("/etc/os-release", "utf-8");
+      const m = osRel.match(/^PRETTY_NAME="?([^"\n]+)"?/m);
+      if (m && m[1]) {
+        return `Linux - ${m[1].trim()} (${process.arch})`;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return `Linux (${process.arch})`;
+}
+
 export class SkillRegistry {
   private skillsByKey = new Map<string, SkillSummary>();
   private orderedSkills: SkillSummary[] = [];
@@ -336,22 +357,33 @@ export class SkillRegistry {
       ? `UNRESTRICTED FULL PC (default cwd: ${opts.workspaceRoot})`
       : `JAILED TO WORKSPACE: ${opts.workspaceRoot}`;
 
+    const isWin = process.platform === "win32";
+    const cliExamples = isWin
+      ? "`web-xray`, `ce`, `rg`, `git`, `wt`, `reac`, `sa`, `fleditor`"
+      : "`rg`, `git`, `web-xray`, `reac`, `sa`, `fleditor`";
+    const elevationRule = isWin
+      ? "pass `elevated: true` on `bash` when UAC Admin rights are needed."
+      : "pass `elevated: true` on `bash` when root (`pkexec`/`sudo`) privileges are needed.";
+    const shellRule = isWin
+      ? "6. On Windows PowerShell 5.1, pipe single-quoted here-strings (`@' ... '@ | python -`) instead of multi-line `python -c \"...\"` quoting, and use `;` (not `&&`) when explicitly passing `shell=\"powershell\"`."
+      : "6. On Linux, `bash` runs scripts via native `/bin/bash` (UTF-8); use single-quoted heredocs (`python3 - << 'EOF'`) for multi-line scripts.";
+
     sections.push(
       [
         "# Pi-MCP Session Established (Antigravity CLI-First Parity)",
-        `- OS: Windows (${process.arch})`,
+        `- OS: ${getOsDisplayLabel()}`,
         `- Workspace Root: ${opts.workspaceRoot}`,
         `- Access Mode: ${accessLabel}`,
         `- Security Mode: ${opts.securityMode}`,
         `- Workspace Epoch: ${opts.workspaceEpoch}`,
         "",
         "## Operating Rules",
-        "1. Prefer CLI tools executed via `bash` (e.g. `web-xray`, `ce`, `rg`, `git`, `wt`, `reac`, `sa`, `fleditor`) over slow sequential calls whenever a CLI skill applies.",
+        `1. Prefer CLI tools executed via \`bash\` (e.g. ${cliExamples}) over slow sequential calls whenever a CLI skill applies.`,
         "2. When the user invokes `skill:/<skill>` or `/<skill>` or a task matches a registered skill below, call `skill(name=\"<skill>\")` first to load its exact CLI instructions before executing commands.",
         "3. Use `read`, `find`, and `grep` for inspecting workspace files; prefer `read` + `edit` (including multi-hunk `edits: [...]`) over rewriting whole files with `write`.",
         "4. Under `turbo-guarded` or `request-review`, mutating or destructive actions may pause for user approval in the Pi-MCP Mediator window. If denied, respect the denial and note any feedback.",
-        "5. Avoid slow sequential loops: use `parallel` to run independent `read`, `find`, `grep`, `skill`, or `bash` calls concurrently, or pass `commands: [...]` to `bash`. Single long `bash` commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task(action='wait'|'status'|'kill')`; pass `elevated: true` on `bash` when UAC Admin rights are needed.",
-        "6. On Windows PowerShell 5.1, pipe single-quoted here-strings (`@' ... '@ | python -`) instead of multi-line `python -c \"...\"` quoting, and use `;` (not `&&`) when explicitly passing `shell=\"powershell\"`.",
+        `5. Avoid slow sequential loops: use \`parallel\` to run independent \`read\`, \`find\`, \`grep\`, \`skill\`, or \`bash\` calls concurrently, or pass \`commands: [...]\` to \`bash\`. Single long \`bash\` commands auto-background after \`wait_ms\` (default 25s) and return a \`task_id\` for \`task(action='wait'|'status'|'kill')\`; ${elevationRule}`,
+        shellRule,
       ].join("\n"),
     );
 

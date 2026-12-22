@@ -32,6 +32,11 @@ const HOOK_PRESETS: Record<string, string> = {
     "- Prefer single targeted disk/file scans over parallel contending scans on the same drive.",
     "- Pass `elevated: true` on `bash` when Administrator privileges (e.g. NTFS MFT) are required.",
   ].join("\n"),
+  bash: [
+    "- Target shell is native Linux Bash: use single-quoted heredocs (`python3 - << 'EOF'`) for multi-line scripts.",
+    "- Prefer targeted `rg` / `find` / `git` CLI commands over broad recursive scans.",
+    "- Pass `elevated: true` on `bash` when root (`pkexec`/`sudo`) privileges are required.",
+  ].join("\n"),
   coding: [
     "- Always inspect `git status` before modifying code and keep edits minimal and atomic.",
     "- Prefer `read` + multi-hunk `edit` over rewriting whole files with `write`.",
@@ -776,6 +781,11 @@ function render(state: MediatorState): void {
   document.documentElement.dataset.theme = state.resolvedDark ? "dark" : "light";
   document.documentElement.dataset.uiStyle = state.uiStyle || "material";
 
+  const shellPresetBtn = document.querySelector<HTMLButtonElement>('.preset-chip[data-preset="ps51"]');
+  if (shellPresetBtn) {
+    shellPresetBtn.textContent = state.platform === "win32" ? "PowerShell 5.1" : "Bash / POSIX";
+  }
+
   el.workspaceLabel.textContent = folderBasename(state.rootDir);
   el.workspaceBtn.title = state.rootDir;
   renderWorkspaceMenu(state);
@@ -995,7 +1005,8 @@ el.customHookInput.addEventListener("input", () => {
 
 document.querySelectorAll<HTMLButtonElement>(".preset-chip").forEach((btn) => {
   btn.addEventListener("click", async () => {
-    const key = btn.dataset.preset || "";
+    const rawKey = btn.dataset.preset || "";
+    const key = rawKey === "ps51" && currentState?.platform && currentState.platform !== "win32" ? "bash" : rawKey;
     const presetText = HOOK_PRESETS[key] ?? "";
     if (key === "clear") {
       el.customHookInput.value = "";

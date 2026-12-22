@@ -9,10 +9,13 @@ const FUNNEL_PORT = 443;
 const BACKUP_PORT = 8443;
 
 export function findTailscaleCli(): string {
-  const candidates = [
-    path.join(process.env.ProgramFiles || "C:\\Program Files", "Tailscale", "tailscale.exe"),
-    path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Tailscale", "tailscale.exe"),
-  ];
+  const candidates =
+    process.platform === "win32"
+      ? [
+          path.join(process.env.ProgramFiles || "C:\\Program Files", "Tailscale", "tailscale.exe"),
+          path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Tailscale", "tailscale.exe"),
+        ]
+      : ["/usr/bin/tailscale", "/usr/local/bin/tailscale", "/snap/bin/tailscale"];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
@@ -150,7 +153,12 @@ export class TailscaleManager {
     );
     if (res.code !== 0) {
       await this._restore443().catch(() => undefined);
-      throw new Error((res.stderr || res.stdout).trim() || `Tailscale funnel exited with code ${res.code}`);
+      const rawErr = (res.stderr || res.stdout).trim() || `Tailscale funnel exited with code ${res.code}`;
+      const linuxPermHint =
+        process.platform === "linux" && /permission denied|operator|must be run as root|access denied/i.test(rawErr)
+          ? ' (Linux hint: run "sudo tailscale set --operator=$USER" once to allow non-root Funnel control.)'
+          : "";
+      throw new Error(`${rawErr}${linuxPermHint}`);
     }
     this.funnelActive = true;
     return `https://${dns}`;

@@ -10,7 +10,7 @@ import { SkillRegistry } from "./skills";
 import { PiToolset, type ToolResult } from "./tools";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const SERVER_VERSION = "2.0.0";
+const SERVER_VERSION = "2.4.0";
 
 function tsNow(): string {
   const d = new Date();
