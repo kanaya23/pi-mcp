@@ -13,9 +13,9 @@
     "start": "npm run build && electron .",
     "start:headless": "npm run build:main && node out/main/cli.js",
     "test": "tsc -p tsconfig.test.json && node --test out-test/tests/*.test.js",
-    "dist": "npm run build && electron-builder --win portable",
-    "dist:win": "npm run build && electron-builder --win portable",
-    "dist:linux": "npm run build && electron-builder --linux AppImage deb"
+    "dist": "npm run build && electron-builder --win portable --publish never",
+    "dist:win": "npm run build && electron-builder --win portable --publish never",
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb --publish never"
   },
   "keywords": [
     "mcp",
