@@ -9,6 +9,7 @@ import type {
   SkillSummary,
   ThemeMode,
   TunnelProvider,
+  UiStyle,
 } from "../shared/types.js";
 
 declare global {
@@ -30,6 +31,11 @@ const HOOK_PRESETS: Record<string, string> = {
     "- Target shell is Windows PowerShell 5.1: use `;` instead of `&&`/`||` inside PowerShell blocks.",
     "- Prefer single targeted disk/file scans over parallel contending scans on the same drive.",
     "- Pass `elevated: true` on `bash` when Administrator privileges (e.g. NTFS MFT) are required.",
+  ].join("\n"),
+  bash: [
+    "- Target shell is native Linux Bash: use single-quoted heredocs (`python3 - << 'EOF'`) for multi-line scripts.",
+    "- Prefer targeted `rg` / `find` / `git` CLI commands over broad recursive scans.",
+    "- Pass `elevated: true` on `bash` when root (`pkexec`/`sudo`) privileges are required.",
   ].join("\n"),
   coding: [
     "- Always inspect `git status` before modifying code and keep edits minimal and atomic.",
@@ -534,7 +540,7 @@ function renderSkills(skills: SkillSummary[], mutedSkills: string[]): void {
   const activeCount = skills.filter((s) => !mutedSet.has(s.name.toLowerCase())).length;
   el.skillsCount.textContent = String(activeCount);
 
-  const q = skillFilter.trim().toLowerCase().replace(/^\/+/, "");
+  const q = skillFilter.trim().toLowerCase().replace(/^(?:skill:\s*)?\/+/, "");
   const filtered = q
     ? skills.filter(
         (s) =>
@@ -582,13 +588,13 @@ function renderSkills(skills: SkillSummary[], mutedSkills: string[]): void {
     mainBtn.addEventListener("click", async () => {
       const doc = await window.piMcp.readSkillDocument(s.name);
       if (!doc) return;
-      currentModalSkillCmd = `/${doc.name}`;
+      currentModalSkillCmd = `skill:/${doc.name}`;
       currentModalFilePath = doc.skillPath;
       el.skillDialogTitle.textContent = `/${doc.name}`;
       el.skillDialogMeta.textContent = `${doc.source} | ${doc.skillPath}`;
       el.skillDialogBody.textContent = doc.content;
       el.skillCopyCmdBtn.hidden = false;
-      el.skillCopyCmdBtn.textContent = `Copy /${doc.name}`;
+      el.skillCopyCmdBtn.textContent = `Copy skill:/${doc.name}`;
       el.skillOpenFileBtn.hidden = false;
       el.skillDialog.showModal();
     });
@@ -600,10 +606,10 @@ function renderSkills(skills: SkillSummary[], mutedSkills: string[]): void {
     copyBtn.type = "button";
     copyBtn.className = "compact-pill-btn";
     copyBtn.textContent = "Copy";
-    copyBtn.title = `Copy /${s.name}`;
+    copyBtn.title = `Copy skill:/${s.name}`;
     copyBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      await window.piMcp.copyText(`/${s.name}`);
+      await window.piMcp.copyText(`skill:/${s.name}`);
       flashButtonLabel(copyBtn, "Copied");
     });
 
@@ -764,11 +770,21 @@ function renderSettingsValues(state: MediatorState): void {
   document.querySelectorAll<HTMLButtonElement>(".theme-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.theme === state.theme);
   });
+
+  document.querySelectorAll<HTMLButtonElement>(".style-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.uiStyle === (state.uiStyle || "material"));
+  });
 }
 
 function render(state: MediatorState): void {
   currentState = state;
   document.documentElement.dataset.theme = state.resolvedDark ? "dark" : "light";
+  document.documentElement.dataset.uiStyle = state.uiStyle || "material";
+
+  const shellPresetBtn = document.querySelector<HTMLButtonElement>('.preset-chip[data-preset="ps51"]');
+  if (shellPresetBtn) {
+    shellPresetBtn.textContent = state.platform === "win32" ? "PowerShell 5.1" : "Bash / POSIX";
+  }
 
   el.workspaceLabel.textContent = folderBasename(state.rootDir);
   el.workspaceBtn.title = state.rootDir;
@@ -989,7 +1005,8 @@ el.customHookInput.addEventListener("input", () => {
 
 document.querySelectorAll<HTMLButtonElement>(".preset-chip").forEach((btn) => {
   btn.addEventListener("click", async () => {
-    const key = btn.dataset.preset || "";
+    const rawKey = btn.dataset.preset || "";
+    const key = rawKey === "ps51" && currentState?.platform && currentState.platform !== "win32" ? "bash" : rawKey;
     const presetText = HOOK_PRESETS[key] ?? "";
     if (key === "clear") {
       el.customHookInput.value = "";
@@ -1096,6 +1113,13 @@ document.querySelectorAll<HTMLButtonElement>(".theme-pill").forEach((btn) => {
   btn.addEventListener("click", async () => {
     const theme = btn.dataset.theme as ThemeMode;
     render(await window.piMcp.setTheme(theme));
+  });
+});
+
+document.querySelectorAll<HTMLButtonElement>(".style-pill").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const style = btn.dataset.uiStyle as UiStyle;
+    render(await window.piMcp.setUiStyle(style));
   });
 });
 

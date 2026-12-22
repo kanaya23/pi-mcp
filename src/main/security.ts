@@ -70,8 +70,32 @@ const DESTRUCTIVE_BASH_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     reason: "Destructive Git history or working-tree operation",
   },
   {
-    pattern: /(-verb\s+runas|\bsudo\b)/i,
-    reason: "Privilege elevation request (`RunAs` / `sudo`)",
+    pattern: /(-verb\s+runas|\bsudo\b|\bpkexec\b|\bdoas\b|\bsu\s+-)/i,
+    reason: "Privilege elevation request (`RunAs` / `sudo` / `pkexec` / `doas`)",
+  },
+  {
+    pattern: /\bdd\s+[^\n]*\bof=\/dev\//i,
+    reason: "Raw block-device write via `dd of=/dev/...`",
+  },
+  {
+    pattern: /\b(mkfs(?:\.[a-z0-9]+)?|fdisk|parted|wipefs|shred)\b/i,
+    reason: "Linux disk formatting, partitioning, or secure wipe command",
+  },
+  {
+    pattern: /\b(chmod|chown)\s+[^\n]*(-R|--recursive)[^\n]*\s+\/(?:\s|$|etc|usr|bin|sbin|lib|boot|var|sys|proc)/i,
+    reason: "Recursive permission/ownership change on system directory",
+  },
+  {
+    pattern: /\bsystemctl\s+(stop|disable|mask)\b/i,
+    reason: "Stopping or disabling a systemd service",
+  },
+  {
+    pattern: /\b(ufw\s+disable|iptables\s+-F|nft\s+flush)\b/i,
+    reason: "Disabling or flushing Linux firewall rules",
+  },
+  {
+    pattern: /\b(reboot|poweroff|halt)\b/i,
+    reason: "System reboot or poweroff command",
   },
   {
     pattern: /(^|\s)-(e|ec|enc|encodedcommand)\b/i,
@@ -92,10 +116,14 @@ const SENSITIVE_PATH_PATTERNS: RegExp[] = [
   /(^|[\\/])\.git([\\/]|$)/i,
   /(^|[\\/])\.env(\.[^\\/]*)?$/i,
   /(^|[\\/])\.ssh([\\/]|$)/i,
+  /(^|[\\/])\.gnupg([\\/]|$)/i,
+  /(^|[\\/])\.aws([\\/]|$)/i,
+  /(^|[\\/])\.kube([\\/]|$)/i,
   /(^|[\\/])\.gemini[\\/]config[\\/](config\.json|mcp_config\.json)$/i,
   /(^|[\\/])\.pi-mcp([\\/]|$)/i,
   /^[a-z]:\\windows([\\/]|$)/i,
   /^[a-z]:\\program files( \(x86\))?([\\/]|$)/i,
+  /^\/(etc|boot|usr|bin|sbin|lib|lib64|root|sys|proc)(\/|$)/,
 ];
 
 function isInsideDir(targetPath: string, rootDir: string): boolean {
@@ -207,7 +235,10 @@ export function evaluateToolCall(
       return {
         action: "ask",
         riskLevel: "destructive",
-        reason: "Administrator (UAC) privilege elevation requested",
+        reason:
+          process.platform === "win32"
+            ? "Administrator (UAC) privilege elevation requested"
+            : "Root (pkexec/sudo) privilege elevation requested",
         summary: formatSummary(toolName, args),
       };
     }
@@ -266,7 +297,10 @@ export function evaluateToolCall(
       return {
         action: "ask",
         riskLevel: "destructive",
-        reason: "Administrator (UAC) privilege elevation requested",
+        reason:
+          process.platform === "win32"
+            ? "Administrator (UAC) privilege elevation requested"
+            : "Root (pkexec/sudo) privilege elevation requested",
         summary: combinedPreview.slice(0, 180) || "elevated command",
       };
     }

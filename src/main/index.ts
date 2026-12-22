@@ -21,6 +21,7 @@ import type {
   ThemeMode,
   TunnelProvider,
   TunnelState,
+  UiStyle,
 } from "../shared/types";
 import { Config } from "./config";
 import { FlightRecorder } from "./flight_recorder";
@@ -71,10 +72,20 @@ function resolveAppIconPath(): string {
     : path.resolve(__dirname, "..", "..", "assets", "icon.png");
 }
 
+function shouldHideToTrayOnClose(): boolean {
+  if (process.platform !== "linux") return true;
+  // Stock GNOME hides the system tray unless AppIndicator extension is installed;
+  // quit cleanly on window close on GNOME so the app never becomes unreachable.
+  const desktop = (process.env.XDG_CURRENT_DESKTOP || "").toLowerCase();
+  if (desktop.includes("gnome")) return false;
+  return Boolean(tray);
+}
+
 function buildState(): MediatorState {
   const localUrl = `http://${config.host}:${config.port}/mcp`;
   const mcpUrl = config.publicUrl ? `${config.publicUrl}/mcp` : localUrl;
   return {
+    platform: process.platform,
     rootDir: config.rootDir,
     recentWorkspaces: config.recentWorkspaces,
     pinnedWorkspaces: config.pinnedWorkspaces,
@@ -84,6 +95,7 @@ function buildState(): MediatorState {
     includeGlobalAgentsSkills: config.includeGlobalAgentsSkills,
     autoStartFunnel: config.autoStartFunnel,
     theme: config.theme,
+    uiStyle: config.uiStyle,
     resolvedDark: nativeTheme.shouldUseDarkColors,
     tunnelState,
     tunnelProvider: config.tunnelProvider,
@@ -335,9 +347,12 @@ function createWindow(): void {
   });
 
   mainWindow.on("close", (event) => {
-    if (!isQuitting) {
+    if (!isQuitting && shouldHideToTrayOnClose()) {
       event.preventDefault();
       mainWindow?.hide();
+    } else if (!isQuitting) {
+      event.preventDefault();
+      void shutdownAndQuit();
     }
   });
 
@@ -468,6 +483,13 @@ function registerIpcHandlers(): void {
     return buildState();
   });
 
+  ipcMain.handle("pi:setUiStyle", (_e, style: UiStyle) => {
+    const valid: UiStyle[] = ["material", "swiss-cli", "powerline"];
+    config.setUiStyle(valid.includes(style) ? style : "material");
+    emitState();
+    return buildState();
+  });
+
   ipcMain.handle("pi:startFunnel", () => startFunnelFlow());
   ipcMain.handle("pi:stopFunnel", () => stopFunnelFlow());
 
@@ -582,6 +604,13 @@ function registerIpcHandlers(): void {
   });
 }
 
+if (process.platform === "linux") {
+  app.commandLine.appendSwitch("ozone-platform-hint", "auto");
+  if (process.env.XDG_SESSION_TYPE === "wayland" || process.env.WAYLAND_DISPLAY) {
+    app.commandLine.appendSwitch("enable-features", "WebRTCPipeWireCapturer");
+  }
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -591,7 +620,9 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    app.setAppUserModelId("io.github.kanaya23.pimcp");
+    if (process.platform === "win32") {
+      app.setAppUserModelId("io.github.kanaya23.pimcp");
+    }
     nativeTheme.themeSource = config.theme;
     nativeTheme.on("updated", () => emitState());
 
@@ -613,7 +644,9 @@ if (!gotLock) {
   });
 
   app.on("window-all-closed", () => {
-    // Stay resident in Windows system tray until Quit is chosen
+    if (!shouldHideToTrayOnClose()) {
+      void shutdownAndQuit();
+    }
   });
 
   process.on("SIGINT", () => void shutdownAndQuit());

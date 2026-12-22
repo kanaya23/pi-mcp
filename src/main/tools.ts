@@ -181,6 +181,46 @@ function findWindowsCmd(): string {
   return fs.existsSync(sysCmd) ? sysCmd : "cmd.exe";
 }
 
+function findLinuxBash(): string {
+  const candidates = ["/bin/bash", "/usr/bin/bash", findExecutableOnPath("bash") || ""];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return "/bin/sh";
+}
+
+export function getLinuxEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (!env.PYTHONUTF8) env.PYTHONUTF8 = "1";
+  if (!env.PYTHONIOENCODING) env.PYTHONIOENCODING = "utf-8";
+  if (!env.LANG && !env.LC_ALL) env.LANG = "C.UTF-8";
+
+  const home = env.HOME || os.homedir();
+  const extraDirs = [
+    path.join(home, ".local", "bin"),
+    path.join(home, ".cargo", "bin"),
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/snap/bin",
+  ];
+  const existing = (env.PATH || "").split(":").filter(Boolean);
+  const seen = new Set(existing);
+  const appended: string[] = [];
+  for (const d of extraDirs) {
+    if (d && !seen.has(d) && fs.existsSync(d)) {
+      seen.add(d);
+      appended.push(d);
+    }
+  }
+  env.PATH = [...existing, ...appended].join(":");
+  return env;
+}
+
+export function getPlatformEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return process.platform === "win32" ? getWindowsEnv(baseEnv) : getLinuxEnv(baseEnv);
+}
+
 export function getWindowsEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   let rawPath = "";
@@ -320,6 +360,7 @@ class BackgroundTaskManager {
       cwd: opts.cwd,
       env: opts.env,
       windowsHide: true,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -479,7 +520,11 @@ function killProcessTree(pid: number): void {
     try {
       process.kill(-pid, "SIGKILL");
     } catch {
-      // ignore
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -501,6 +546,7 @@ function spawnShell(
       cwd,
       env,
       windowsHide: true,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -702,15 +748,20 @@ export class PiToolset {
   }
 
   public getSystemInstructions(): string {
+    const isWin = process.platform === "win32";
+    const osName = isWin ? "Windows" : process.platform === "darwin" ? "macOS" : "Linux";
+    const elevNote = isWin
+      ? "pass `elevated: true` on `bash` when UAC Admin rights are needed."
+      : "pass `elevated: true` on `bash` when root (`pkexec`/`sudo`) privileges are needed.";
     const mode = this.config.readOnly
       ? "READ-ONLY"
       : this.config.unrestricted
         ? `FULL PC (cwd: ${this.config.rootDir})`
         : `Jailed workspace: ${this.config.rootDir}`;
     return [
-      `You are connected to Pi-MCP Mediator on Windows (${mode}, security=${this.config.securityMode}).`,
+      `You are connected to Pi-MCP Mediator on ${osName} (${mode}, security=${this.config.securityMode}).`,
       "IMPORTANT: Before calling any other tool (`read`, `find`, `grep`, `write`, `edit`, `bash`, `screenshot`, `task`, `parallel`), you MUST call `establish` first to receive Antigravity global instructions and registered `/skill` commands.",
-      "Prefer CLI workflows via `bash` guided by `skill(name)` and `parallel` batching over slow sequential tool loops. Long commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task(action='wait'|'status'|'kill')`; pass `elevated: true` on `bash` when UAC Admin rights are needed.",
+      `Prefer CLI workflows via \`bash\` guided by \`skill(name)\` and \`parallel\` batching over slow sequential tool loops. Long commands auto-background after \`wait_ms\` (default 25s) and return a \`task_id\` for \`task(action='wait'|'status'|'kill')\`; ${elevNote}`,
     ].join("\n");
   }
 
@@ -748,7 +799,7 @@ export class PiToolset {
           properties: {
             name: {
               type: "string",
-              description: "Skill name (with or without leading '/', e.g. 'web-xray' or '/cheat-engine').",
+              description: "Skill name (with or without 'skill:/' or leading '/', e.g. 'web-xray', '/cheat-engine', or 'skill:/web-xray').",
             },
             reference_path: {
               type: "string",
@@ -978,7 +1029,9 @@ export class PiToolset {
         {
           name: "bash",
           description:
-            "Execute shell command(s) on the local Windows PC (smart routing across UTF-8 PowerShell .ps1, cmd.exe, and Git Bash). Long single commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task`. Supports `elevated: true` (UAC) and parallel `commands[]`.",
+            process.platform === "win32"
+              ? "Execute shell command(s) on the local Windows PC (smart routing across UTF-8 PowerShell .ps1, cmd.exe, and Git Bash). Long single commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task`. Supports `elevated: true` (UAC) and parallel `commands[]`."
+              : "Execute shell command(s) on the local Linux/POSIX machine (native bash/sh/zsh). Long single commands auto-background after `wait_ms` (default 25s) and return a `task_id` for `task`. Supports `elevated: true` (pkexec/sudo) and parallel `commands[]`.",
           annotations: {
             title: "Run Shell Command",
             readOnlyHint: false,
@@ -1000,7 +1053,7 @@ export class PiToolset {
               },
               shell: {
                 type: "string",
-                enum: ["auto", "powershell", "cmd", "bash"],
+                enum: ["auto", "powershell", "cmd", "bash", "sh", "zsh"],
                 description: "Target shell (default: 'auto').",
               },
               cwd: {
@@ -1026,7 +1079,10 @@ export class PiToolset {
               },
               elevated: {
                 type: "boolean",
-                description: "Windows only: request Administrator (UAC) elevation via RunAs.",
+                description:
+                  process.platform === "win32"
+                    ? "Windows: request Administrator (UAC) elevation via RunAs."
+                    : "Linux: request root elevation via pkexec (GUI) or passwordless sudo.",
               },
             },
           },
@@ -1451,7 +1507,7 @@ export class PiToolset {
     caseSensitive: boolean,
     maxResults: number,
   ): Promise<ToolResult | null> {
-    const env = process.platform === "win32" ? getWindowsEnv() : { ...process.env };
+    const env = getPlatformEnv();
     const rgExe = findExecutableOnPath("rg", env.PATH);
     if (!rgExe) return null;
 
@@ -1997,8 +2053,13 @@ export class PiToolset {
     let usedShell = requestedShell;
 
     if (!isWin) {
-      usedShell = "sh";
-      res = await spawnShell("/bin/sh", ["-c", command], cwd, env, timeoutMs);
+      const spec = this._prepareLinuxSpawn(command, requestedShell);
+      usedShell = spec.shellLabel;
+      try {
+        res = await spawnShell(spec.exe, spec.args, cwd, env, timeoutMs);
+      } finally {
+        spec.cleanup();
+      }
     } else {
       const primaryRoute = this._detectShellRoute(command, requestedShell);
       usedShell = primaryRoute;
@@ -2144,6 +2205,76 @@ export class PiToolset {
     ].join("\n");
   }
 
+  private _prepareLinuxElevatedSpawn(command: string, cwd: string): {
+    exe: string;
+    args: string[];
+    shellLabel: string;
+    cleanup: () => void;
+  } {
+    const bashExe = findLinuxBash();
+    const tmpSh = path.join(
+      os.tmpdir(),
+      `pi_mcp_elev_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.sh`,
+    );
+    const sq = (p: string) => p.replace(/'/g, "'\\''");
+    const body = `cd '${sq(cwd)}' || exit 1\n${command.replace(/\r\n/g, "\n")}\n`;
+    fs.writeFileSync(tmpSh, body, { encoding: "utf-8", mode: 0o700 });
+    const cleanup = () => {
+      try {
+        if (fs.existsSync(tmpSh)) fs.unlinkSync(tmpSh);
+      } catch {
+        // ignore
+      }
+    };
+
+    const hasGui = Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+    const pkexecExe = findExecutableOnPath("pkexec");
+    if (pkexecExe && hasGui) {
+      return {
+        exe: pkexecExe,
+        args: ["env", "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8", bashExe, tmpSh],
+        shellLabel: "bash-pkexec",
+        cleanup,
+      };
+    }
+
+    const sudoExe = findExecutableOnPath("sudo");
+    if (sudoExe) {
+      return {
+        exe: sudoExe,
+        args: ["-n", bashExe, tmpSh],
+        shellLabel: "bash-sudo",
+        cleanup,
+      };
+    }
+
+    cleanup();
+    throw new Error("Elevated execution on Linux requires `pkexec` (PolicyKit) or passwordless `sudo`.");
+  }
+
+  private _prepareLinuxSpawn(command: string, requestedShell: string): {
+    exe: string;
+    args: string[];
+    shellLabel: string;
+    cleanup: () => void;
+  } {
+    let exe: string;
+    let label: string;
+    if (requestedShell === "sh") {
+      exe = "/bin/sh";
+      label = "sh";
+    } else if (requestedShell === "zsh") {
+      const zsh = findExecutableOnPath("zsh");
+      exe = zsh || findLinuxBash();
+      label = zsh ? "zsh" : path.basename(exe);
+    } else {
+      exe = findLinuxBash();
+      label = path.basename(exe);
+    }
+    const spec = this._prepareBashSpawn(command, exe);
+    return { ...spec, shellLabel: label };
+  }
+
   private _prepareSingleSpawn(
     command: string,
     cwd: string,
@@ -2151,7 +2282,10 @@ export class PiToolset {
     elevated: boolean,
   ): { exe: string; args: string[]; shellLabel: string; cleanup: () => void } {
     if (process.platform !== "win32") {
-      return { exe: "/bin/sh", args: ["-c", command], shellLabel: "sh", cleanup: () => undefined };
+      if (elevated) {
+        return this._prepareLinuxElevatedSpawn(command, cwd);
+      }
+      return this._prepareLinuxSpawn(command, requestedShell);
     }
     if (elevated) {
       return this._prepareElevatedPsSpawn(command, cwd);
@@ -2179,7 +2313,7 @@ export class PiToolset {
     );
     const requestedShell = String(args.shell || "auto");
     const elevated = args.elevated === true;
-    const env = process.platform === "win32" ? getWindowsEnv() : { ...process.env };
+    const env = getPlatformEnv();
 
     const batchCommands = Array.isArray(args.commands)
       ? args.commands.map((c) => String(c)).filter((c) => c.trim().length > 0)
@@ -2475,6 +2609,10 @@ export class PiToolset {
     }
 
     const tmpPng = path.join(os.tmpdir(), `pi_mcp_shot_${Date.now()}.png`);
+    if (process.platform !== "win32") {
+      return this._captureLinuxScreenFallback(tmpPng);
+    }
+
     const boundsExpr =
       monitor === "primary"
         ? "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds"
@@ -2501,6 +2639,54 @@ export class PiToolset {
         throw new Error(res.stderr.trim() || "Screen capture failed.");
       }
       return fs.readFileSync(tmpPng);
+    } finally {
+      try {
+        if (fs.existsSync(tmpPng)) fs.unlinkSync(tmpPng);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async _captureLinuxScreenFallback(tmpPng: string): Promise<Buffer> {
+    const env = getLinuxEnv();
+    const isWayland =
+      env.XDG_SESSION_TYPE === "wayland" || Boolean(env.WAYLAND_DISPLAY);
+
+    const candidates: Array<{ bin: string; args: string[] }> = isWayland
+      ? [
+          { bin: "grim", args: [tmpPng] },
+          { bin: "gnome-screenshot", args: ["-f", tmpPng] },
+          { bin: "spectacle", args: ["-b", "-n", "-o", tmpPng] },
+          { bin: "scrot", args: [tmpPng] },
+        ]
+      : [
+          { bin: "scrot", args: [tmpPng] },
+          { bin: "maim", args: [tmpPng] },
+          { bin: "import", args: ["-window", "root", tmpPng] },
+          { bin: "gnome-screenshot", args: ["-f", tmpPng] },
+          { bin: "xfce4-screenshooter", args: ["-f", "-s", tmpPng] },
+        ];
+
+    const tried: string[] = [];
+    try {
+      for (const c of candidates) {
+        const exe = findExecutableOnPath(c.bin, env.PATH);
+        if (!exe) continue;
+        tried.push(c.bin);
+        const res = await spawnShell(exe, c.args, this.config.rootDir, env, 15_000);
+        if (res.code === 0 && fs.existsSync(tmpPng) && fs.statSync(tmpPng).size > 0) {
+          return fs.readFileSync(tmpPng);
+        }
+      }
+      const installHint = isWayland
+        ? "Install `grim` (wlroots) or `gnome-screenshot` (GNOME), or grant PipeWire screen access."
+        : "Install `scrot`, `maim`, or `gnome-screenshot`.";
+      throw new Error(
+        tried.length > 0
+          ? `Linux screen capture failed (tried: ${tried.join(", ")}). ${installHint}`
+          : `No Linux screenshot CLI found on PATH. ${installHint}`,
+      );
     } finally {
       try {
         if (fs.existsSync(tmpPng)) fs.unlinkSync(tmpPng);

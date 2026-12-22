@@ -7,6 +7,7 @@ import type {
   SkillDocument,
   ThemeMode,
   TunnelProvider,
+  UiStyle,
 } from "../shared/types";
 
 const api: PiMcpApi = {
@@ -32,6 +33,7 @@ const api: PiMcpApi = {
   setNgrokConfig: (authToken: string, domain: string) =>
     ipcRenderer.invoke("pi:setNgrokConfig", authToken, domain) as Promise<MediatorState>,
   setTheme: (theme: ThemeMode) => ipcRenderer.invoke("pi:setTheme", theme) as Promise<MediatorState>,
+  setUiStyle: (style: UiStyle) => ipcRenderer.invoke("pi:setUiStyle", style) as Promise<MediatorState>,
   startFunnel: () => ipcRenderer.invoke("pi:startFunnel") as Promise<MediatorState>,
   stopFunnel: () => ipcRenderer.invoke("pi:stopFunnel") as Promise<MediatorState>,
   newSession: () => ipcRenderer.invoke("pi:newSession") as Promise<MediatorState>,

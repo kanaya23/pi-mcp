@@ -144,12 +144,13 @@ function buildIcoFromPngs(entries) {
   return Buffer.concat([header, ...dirEntries, ...payloads]);
 }
 
+const png512 = renderIconPng(512);
 const png256 = renderIconPng(256);
 const png64 = renderIconPng(64);
 const png32 = renderIconPng(32);
 const png16 = renderIconPng(16);
 
-fs.writeFileSync(path.join(assetsDir, "icon.png"), png256);
+fs.writeFileSync(path.join(assetsDir, "icon.png"), png512);
 fs.writeFileSync(
   path.join(assetsDir, "icon.ico"),
   buildIcoFromPngs([

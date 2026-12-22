@@ -1,20 +1,40 @@
-# Pi-MCP Mediator (Portable Windows)
+# Pi-MCP Mediator (Portable Windows & Linux)
 
-Portable, zero-admin Windows Electron mediator that exposes local coding tools, Windows screen capture, and CLI skills over a public HTTPS tunnel with OAuth 2.1 + PKCE and interactive security gating.
+Portable, zero-admin **Windows & Linux** Electron mediator (plus a pure-Node headless CLI) that exposes local coding tools, desktop screen capture, and CLI skills over a public HTTPS tunnel with OAuth 2.1 + PKCE and interactive security gating.
 
-Built to work out of the box on **restricted work or university laptops** — **no Tailscale, no admin rights, and no installer required**.
+Built to work out of the box on **restricted work/university laptops and Linux desktops/servers** — **no Tailscale, no admin rights, and no installer required**.
 
 ## Quick Start (Zero Install)
 
+### Windows
 1. Download **`Pi-MCP.exe`** from the [Releases](../../releases/latest) page.
 2. Double-click `Pi-MCP.exe`. It runs as a standard user (`asInvoker`, no UAC prompt) and stores preferences in `%USERPROFILE%\.pi-mcp\`.
-3. By default, **Tunnel provider = Auto** automatically connects a public HTTPS endpoint:
-   - **Tailscale Funnel** - used first if Tailscale is installed and already signed in.
-   - **ngrok** - used automatically if an authtoken is saved in Settings, `NGROK_AUTHTOKEN` is set, or a local `ngrok.yml` is detected. Downloads portable `ngrok.exe` into `%USERPROFILE%\.pi-mcp\bin\` once (or drop `ngrok.exe` next to `Pi-MCP.exe` for offline USB use). Supports optional free static domains (`name.ngrok-free.app`) via `--domain=` and sends `ngrok-skip-browser-warning: true` on health probes.
-   - **Cloudflare Quick Tunnel** (`--protocol http2 --edge-ip-version 4`) - used automatically after a fast 2.5s TCP `7844` reachability pre-check. Downloads portable `cloudflared.exe` into `%USERPROFILE%\.pi-mcp\bin\` once (or place `cloudflared.exe` next to `Pi-MCP.exe`).
-   - **SSH Tunnel (`pinggy:443` / `localhost.run`)** - automatic fallback using Windows built-in `OpenSSH\ssh.exe` with zero downloads if port `7844` is blocked or Cloudflare fails.
-   - **Local** - localhost only (`http://127.0.0.1:3847/mcp`).
-4. Copy the live `https://.../mcp` URL shown right under the top bar (and OAuth credentials inside **Settings**), then paste into Gemini / Claude / ChatGPT.
+
+### Linux (Portable AppImage or Debian `.deb`)
+1. Download **`Pi-MCP-Linux-x86_64.AppImage`** (portable, zero-install) or **`Pi-MCP-Linux-amd64.deb`** from the [Releases](../../releases/latest) page.
+2. For the AppImage:
+   ```bash
+   chmod +x Pi-MCP-Linux-x86_64.AppImage
+   ./Pi-MCP-Linux-x86_64.AppImage
+   ```
+   *(On systems where AppArmor restricts Electron's SUID sandbox, pass `--no-sandbox` or install the `.deb` package.)*
+3. Preferences and downloaded portable tunnel binaries are stored in `~/.pi-mcp/`.
+
+### Headless Linux / Server CLI (No GUI)
+```bash
+npm install
+npm run start:headless -- --root /path/to/workspace --provider auto
+```
+
+### Connecting Your AI Client
+By default, **Tunnel provider = Auto** automatically connects a public HTTPS endpoint:
+- **Tailscale Funnel** - used first if Tailscale is installed and signed in (on Linux, run `sudo tailscale set --operator=$USER` once for non-root Funnel control).
+- **ngrok** - used automatically if an authtoken is saved in Settings, `NGROK_AUTHTOKEN` is set, or a local `ngrok.yml` is detected. Downloads portable `ngrok` into `~/.pi-mcp/bin/` once.
+- **Cloudflare Quick Tunnel** (`--protocol http2 --edge-ip-version 4`) - used automatically after a fast 2.5s TCP `7844` reachability pre-check. Downloads portable `cloudflared` into `~/.pi-mcp/bin/` once.
+- **SSH Tunnel (`pinggy:443` / `localhost.run`)** - automatic fallback using system `ssh` with zero downloads if port `7844` is blocked or Cloudflare fails.
+- **Local** - localhost only (`http://127.0.0.1:3847/mcp`).
+
+Copy the live `https://.../mcp` URL shown right under the top bar (and OAuth credentials inside **Settings**), then paste into Gemini / Claude / ChatGPT.
 
 ## Features
 
@@ -52,14 +72,14 @@ Built to work out of the box on **restricted work or university laptops** — **
 
 ## Development & Packaging
 
-```powershell
+```bash
 npm install
 npm test
 npm start
-npm run dist
+npm run start:headless -- --no-funnel
+npm run dist:win    # -> dist/Pi-MCP.exe
+npm run dist:linux  # -> dist/Pi-MCP-Linux-*.AppImage & .deb
 ```
-
-`npm run dist` builds the standalone portable Windows executable at `dist/Pi-MCP.exe` and unpacked directory at `dist/win-unpacked/Pi-MCP.exe`.
 
 ## License
 

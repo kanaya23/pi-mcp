@@ -19,6 +19,18 @@ const NGROK_WIN_ZIP_URL =
 const MIN_NGROK_BYTES = 5 * 1024 * 1024;
 const MAX_REDIRECTS = 8;
 
+function linuxDownloadArch(): "amd64" | "arm64" {
+  return process.arch === "arm64" ? "arm64" : "amd64";
+}
+
+function getCloudflaredLinuxUrl(): string {
+  return `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${linuxDownloadArch()}`;
+}
+
+function getNgrokLinuxTgzUrl(): string {
+  return `https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-${linuxDownloadArch()}.tgz`;
+}
+
 const SSH_IGNORED_HOSTS = new Set([
   "admin.localhost.run",
   "localhost.run",
@@ -216,42 +228,54 @@ function findOnPath(names: string[]): string | null {
 }
 
 export function findCloudflaredCli(dataDir?: string): string | null {
+  const isWin = process.platform === "win32";
+  const binName = isWin ? "cloudflared.exe" : "cloudflared";
   const candidates: string[] = [];
   if (process.env.PI_MCP_CLOUDFLARED_PATH) {
     candidates.push(process.env.PI_MCP_CLOUDFLARED_PATH);
   }
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, "cloudflared.exe"));
+    candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, binName));
   }
-  candidates.push(path.join(path.dirname(process.execPath), "cloudflared.exe"));
+  if (process.env.APPIMAGE) {
+    candidates.push(path.join(path.dirname(process.env.APPIMAGE), binName));
+  }
+  candidates.push(path.join(path.dirname(process.execPath), binName));
   if (dataDir) {
-    candidates.push(path.join(dataDir, "bin", "cloudflared.exe"));
+    candidates.push(path.join(dataDir, "bin", binName));
   }
-  if (process.platform === "win32") {
+  if (isWin) {
     candidates.push(
       path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "cloudflared", "cloudflared.exe"),
       path.join(process.env.ProgramFiles || "C:\\Program Files", "cloudflared", "cloudflared.exe"),
     );
+  } else {
+    candidates.push("/usr/local/bin/cloudflared", "/usr/bin/cloudflared", "/snap/bin/cloudflared");
   }
   for (const c of candidates) {
     if (c && fs.existsSync(c)) return c;
   }
-  return findOnPath(process.platform === "win32" ? ["cloudflared.exe", "cloudflared"] : ["cloudflared"]);
+  return findOnPath(isWin ? ["cloudflared.exe", "cloudflared"] : ["cloudflared"]);
 }
 
 export function findNgrokCli(dataDir?: string): string | null {
+  const isWin = process.platform === "win32";
+  const binName = isWin ? "ngrok.exe" : "ngrok";
   const candidates: string[] = [];
   if (process.env.PI_MCP_NGROK_PATH) {
     candidates.push(process.env.PI_MCP_NGROK_PATH);
   }
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, "ngrok.exe"));
+    candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, binName));
   }
-  candidates.push(path.join(path.dirname(process.execPath), "ngrok.exe"));
+  if (process.env.APPIMAGE) {
+    candidates.push(path.join(path.dirname(process.env.APPIMAGE), binName));
+  }
+  candidates.push(path.join(path.dirname(process.execPath), binName));
   if (dataDir) {
-    candidates.push(path.join(dataDir, "bin", "ngrok.exe"));
+    candidates.push(path.join(dataDir, "bin", binName));
   }
-  if (process.platform === "win32") {
+  if (isWin) {
     const localAppData = process.env.LOCALAPPDATA || "";
     const programData = process.env.ProgramData || "C:\\ProgramData";
     if (localAppData) {
@@ -264,11 +288,13 @@ export function findNgrokCli(dataDir?: string): string | null {
       path.join(process.env.ProgramFiles || "C:\\Program Files", "ngrok", "ngrok.exe"),
       path.join(programData, "chocolatey", "bin", "ngrok.exe"),
     );
+  } else {
+    candidates.push("/usr/local/bin/ngrok", "/usr/bin/ngrok", "/snap/bin/ngrok");
   }
   for (const c of candidates) {
     if (c && fs.existsSync(c)) return c;
   }
-  return findOnPath(process.platform === "win32" ? ["ngrok.exe", "ngrok"] : ["ngrok"]);
+  return findOnPath(isWin ? ["ngrok.exe", "ngrok"] : ["ngrok"]);
 }
 
 export function hasLocalNgrokAuthToken(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -397,21 +423,27 @@ export async function ensureCloudflaredCli(
 ): Promise<string> {
   const existing = findCloudflaredCli(dataDir);
   if (existing) return existing;
-  if (process.platform !== "win32") {
+  const isWin = process.platform === "win32";
+  const isLinux = process.platform === "linux";
+  if (!isWin && !isLinux) {
     throw new Error("cloudflared is not installed on PATH.");
   }
 
   const binDir = path.join(dataDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
-  const targetPath = path.join(binDir, "cloudflared.exe");
+  const targetPath = path.join(binDir, isWin ? "cloudflared.exe" : "cloudflared");
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  const downloadUrl = isWin ? CLOUDFLARED_WIN_URL : getCloudflaredLinuxUrl();
 
   onProgress?.("Downloading portable cloudflared...");
   try {
-    await downloadFileWithRedirects(CLOUDFLARED_WIN_URL, tmpPath, "cloudflared", onProgress);
+    await downloadFileWithRedirects(downloadUrl, tmpPath, "cloudflared", onProgress);
     const stat = fs.statSync(tmpPath);
     if (stat.size < MIN_CLOUDFLARED_BYTES) {
       throw new Error(`Downloaded cloudflared binary looks incomplete (${stat.size} bytes).`);
+    }
+    if (!isWin) {
+      fs.chmodSync(tmpPath, 0o755);
     }
     fs.renameSync(tmpPath, targetPath);
     return targetPath;
@@ -431,58 +463,74 @@ export async function ensureNgrokCli(
 ): Promise<string> {
   const existing = findNgrokCli(dataDir);
   if (existing) return existing;
-  if (process.platform !== "win32") {
+  const isWin = process.platform === "win32";
+  const isLinux = process.platform === "linux";
+  if (!isWin && !isLinux) {
     throw new Error("ngrok is not installed on PATH.");
   }
 
   const binDir = path.join(dataDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
-  const targetPath = path.join(binDir, "ngrok.exe");
-  const tmpZip = path.join(binDir, `ngrok.${process.pid}.${Date.now()}.zip`);
+  const targetPath = path.join(binDir, isWin ? "ngrok.exe" : "ngrok");
+  const tmpArchive = path.join(binDir, `ngrok.${process.pid}.${Date.now()}.${isWin ? "zip" : "tgz"}`);
 
   onProgress?.("Downloading portable ngrok...");
   try {
-    await downloadFileWithRedirects(NGROK_WIN_ZIP_URL, tmpZip, "ngrok", onProgress);
+    await downloadFileWithRedirects(
+      isWin ? NGROK_WIN_ZIP_URL : getNgrokLinuxTgzUrl(),
+      tmpArchive,
+      "ngrok",
+      onProgress,
+    );
     onProgress?.("Extracting portable ngrok...");
-    const sysRoot = process.env.SystemRoot || "C:\\Windows";
-    const tarExe = path.join(sysRoot, "System32", "tar.exe");
-    let extracted = false;
-    if (fs.existsSync(tarExe)) {
-      try {
-        await execFileAsync(tarExe, ["-xf", tmpZip, "-C", binDir], {
-          windowsHide: true,
-          timeout: 30_000,
-        });
-        extracted = fs.existsSync(targetPath);
-      } catch {
-        extracted = false;
+    if (isWin) {
+      const sysRoot = process.env.SystemRoot || "C:\\Windows";
+      const tarExe = path.join(sysRoot, "System32", "tar.exe");
+      let extracted = false;
+      if (fs.existsSync(tarExe)) {
+        try {
+          await execFileAsync(tarExe, ["-xf", tmpArchive, "-C", binDir], {
+            windowsHide: true,
+            timeout: 30_000,
+          });
+          extracted = fs.existsSync(targetPath);
+        } catch {
+          extracted = false;
+        }
       }
-    }
-    if (!extracted) {
-      const psExe = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-      const esc = (p: string) => p.replace(/'/g, "''");
-      await execFileAsync(
-        fs.existsSync(psExe) ? psExe : "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `Expand-Archive -LiteralPath '${esc(tmpZip)}' -DestinationPath '${esc(binDir)}' -Force`,
-        ],
-        { windowsHide: true, timeout: 45_000 },
-      );
+      if (!extracted) {
+        const psExe = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+        const esc = (p: string) => p.replace(/'/g, "''");
+        await execFileAsync(
+          fs.existsSync(psExe) ? psExe : "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `Expand-Archive -LiteralPath '${esc(tmpArchive)}' -DestinationPath '${esc(binDir)}' -Force`,
+          ],
+          { windowsHide: true, timeout: 45_000 },
+        );
+      }
+    } else {
+      await execFileAsync("tar", ["-xzf", tmpArchive, "-C", binDir], {
+        timeout: 30_000,
+      });
     }
     if (!fs.existsSync(targetPath)) {
-      throw new Error("ngrok.exe was not found inside the downloaded archive.");
+      throw new Error(`${path.basename(targetPath)} was not found inside the downloaded archive.`);
     }
     const stat = fs.statSync(targetPath);
     if (stat.size < MIN_NGROK_BYTES) {
       throw new Error(`Extracted ngrok binary looks incomplete (${stat.size} bytes).`);
     }
+    if (!isWin) {
+      fs.chmodSync(targetPath, 0o755);
+    }
     return targetPath;
   } finally {
     try {
-      if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip);
+      if (fs.existsSync(tmpArchive)) fs.unlinkSync(tmpArchive);
     } catch {
       // ignore cleanup error
     }
@@ -501,6 +549,13 @@ function terminateChild(child: ChildProcess | null): void {
       return;
     } catch {
       // fall through to kill()
+    }
+  } else if (pid) {
+    try {
+      process.kill(-pid, "SIGTERM");
+      return;
+    } catch {
+      // fall through to direct kill()
     }
   }
   try {
@@ -582,6 +637,7 @@ export class TunnelManager {
       // Keep stdin piped for SSH tunnels so pinggy-443 / localhost.run do not exit on EOF
       const child = spawn(exe, args, {
         windowsHide: true,
+        detached: process.platform !== "win32",
         env: opts?.env ?? process.env,
         stdio: kind === "ssh" ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
       });
@@ -772,7 +828,11 @@ export class TunnelManager {
   ): Promise<TunnelStartResult> {
     const sshExe = findSshCli();
     if (!sshExe) {
-      throw new Error("Windows OpenSSH (ssh.exe) not found on this machine.");
+      throw new Error(
+        process.platform === "win32"
+          ? "Windows OpenSSH (ssh.exe) not found on this machine."
+          : "OpenSSH client (ssh) not found on PATH. Install openssh-client.",
+      );
     }
     onProgress?.(`Connecting ${endpointLabel}...`);
     const { publicUrl, child } = await this._spawnAndWaitForUrl(
@@ -809,6 +869,9 @@ export class TunnelManager {
   ): Promise<TunnelStartResult> {
     const errors: string[] = [];
 
+    const nullKnownHosts =
+      process.platform === "win32" ? "UserKnownHostsFile=NUL" : "UserKnownHostsFile=/dev/null";
+
     // 1. Pinggy over TCP 443 (works even when campus/corporate Wi-Fi blocks outbound SSH port 22)
     try {
       return await this._startSshEndpoint(
@@ -820,7 +883,7 @@ export class TunnelManager {
           "-o",
           "StrictHostKeyChecking=no",
           "-o",
-          "UserKnownHostsFile=NUL",
+          nullKnownHosts,
           "-o",
           "BatchMode=yes",
           "-o",
@@ -851,7 +914,7 @@ export class TunnelManager {
           "-o",
           "StrictHostKeyChecking=no",
           "-o",
-          "UserKnownHostsFile=NUL",
+          nullKnownHosts,
           "-o",
           "BatchMode=yes",
           "-o",
