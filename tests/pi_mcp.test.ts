@@ -901,6 +901,9 @@ test(
     const explorerLikeEnv: NodeJS.ProcessEnv = {
       SystemRoot: process.env.SystemRoot || "C:\\Windows",
       ComSpec: process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
+      USERPROFILE: process.env.USERPROFILE,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
       Path: process.env.PATH || "C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
     };
     const merged = getWindowsEnv(explorerLikeEnv);
@@ -908,6 +911,7 @@ test(
     assert.equal("Path" in merged, false, "Duplicate Path key must be normalized to PATH");
     const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'ENV_OK'"], {
       env: merged,
+      stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf-8",
       timeout: 20000,
     });
