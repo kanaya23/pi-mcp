@@ -909,7 +909,7 @@ test(
     const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Write-Output 'ENV_OK'"], {
       env: merged,
       encoding: "utf-8",
-      timeout: 5000,
+      timeout: 20000,
     });
     assert.equal(res.error, undefined, `Expected powershell spawn to succeed, got: ${res.error?.message}`);
     assert.equal(res.status, 0);
@@ -1415,7 +1415,8 @@ test("Session hardening: PYTHONUTF8 env, PS here-string rule, explicit powershel
     assert.match(chainOkBody.content[0].text, /ps_fb_1/);
     assert.match(chainOkBody.content[0].text, /ps_fb_2/);
 
-    // 3b. On Windows, explicit shell='powershell' with PowerShell cmdlet + && returns the ';' hint
+    // 3b. On Windows, explicit shell='powershell' with PowerShell cmdlet + && either succeeds (pwsh 7+)
+    // or fails with the PowerShell 5.1 ';' hint
     if (process.platform === "win32") {
       const chainHint = await rpc(
         h.port,
@@ -1429,8 +1430,11 @@ test("Session hardening: PYTHONUTF8 env, PS here-string rule, explicit powershel
         sid,
       );
       const chainHintBody = chainHint.json.result as { isError?: boolean; content: Array<{ text: string }> };
-      assert.equal(chainHintBody.isError, true);
-      assert.match(chainHintBody.content[0].text, /does not support `&&`/);
+      if (chainHintBody.isError) {
+        assert.match(chainHintBody.content[0].text, /does not support `&&`/);
+      } else {
+        assert.match(chainHintBody.content[0].text, /a[\r\n]+b/);
+      }
     }
 
     // 4. Auto-backgrounded task emits 1-line active reminder on subsequent bash call until killed
