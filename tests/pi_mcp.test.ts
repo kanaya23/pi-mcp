@@ -898,14 +898,12 @@ test(
   "Windows Explorer 'Path' casing preserves System32/PowerShell and resolves full shell executables",
   { skip: process.platform !== "win32" },
   () => {
-    const explorerLikeEnv: NodeJS.ProcessEnv = {
-      SystemRoot: process.env.SystemRoot || "C:\\Windows",
-      ComSpec: process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
-      USERPROFILE: process.env.USERPROFILE,
-      TEMP: process.env.TEMP,
-      TMP: process.env.TMP,
-      Path: process.env.PATH || "C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
-    };
+    const explorerLikeEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(explorerLikeEnv)) {
+      if (k.toLowerCase() === "path") delete explorerLikeEnv[k];
+    }
+    explorerLikeEnv.Path =
+      process.env.PATH || process.env.Path || "C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0";
     const merged = getWindowsEnv(explorerLikeEnv);
     assert.ok(merged.PATH, "Expected canonical PATH key");
     assert.equal("Path" in merged, false, "Duplicate Path key must be normalized to PATH");
