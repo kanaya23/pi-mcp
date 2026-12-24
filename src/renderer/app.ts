@@ -1,6 +1,8 @@
 import type {
   ActivityEntry,
   ApprovalRequest,
+  DevicePeer,
+  DeviceRole,
   InstructionSourceSummary,
   MediatorState,
   PiMcpApi,
@@ -54,7 +56,7 @@ const HOOK_PRESETS: Record<string, string> = {
 };
 
 let currentState: MediatorState | null = null;
-let activeTab: "activity" | "skills" | "instructions" = "activity";
+let activeTab: "activity" | "skills" | "instructions" | "devices" | "share" = "activity";
 let revealSecrets = false;
 let skillFilter = "";
 let activityErrorsOnly = false;
@@ -88,14 +90,37 @@ const el = {
   tabActivity: document.getElementById("tab-activity") as HTMLButtonElement,
   tabSkills: document.getElementById("tab-skills") as HTMLButtonElement,
   tabInstructions: document.getElementById("tab-instructions") as HTMLButtonElement,
+  tabDevices: document.getElementById("tab-devices") as HTMLButtonElement,
+  tabShare: document.getElementById("tab-share") as HTMLButtonElement,
   panelActivity: document.getElementById("panel-activity") as HTMLElement,
   panelSkills: document.getElementById("panel-skills") as HTMLElement,
   panelInstructions: document.getElementById("panel-instructions") as HTMLElement,
+  panelDevices: document.getElementById("panel-devices") as HTMLElement,
+  panelShare: document.getElementById("panel-share") as HTMLElement,
   skillsCount: document.getElementById("skills-count") as HTMLSpanElement,
+  devicesCount: document.getElementById("devices-count") as HTMLSpanElement,
   activityErrorsBtn: document.getElementById("activity-errors-btn") as HTMLButtonElement,
   newSessionBtn: document.getElementById("new-session-btn") as HTMLButtonElement,
   skillSearchInput: document.getElementById("skill-search-input") as HTMLInputElement,
   previewEstablishBtn: document.getElementById("preview-establish-btn") as HTMLButtonElement,
+  copyPairUrlBtn: document.getElementById("copy-pair-url-btn") as HTMLButtonElement,
+  discoverDevicesBtn: document.getElementById("discover-devices-btn") as HTMLButtonElement,
+  activeDeviceBanner: document.getElementById("active-device-banner") as HTMLDivElement,
+  activeDeviceText: document.getElementById("active-device-text") as HTMLSpanElement,
+  activeDeviceResetBtn: document.getElementById("active-device-reset-btn") as HTMLButtonElement,
+  devicesList: document.getElementById("devices-list") as HTMLDivElement,
+  shareStatusTag: document.getElementById("share-status-tag") as HTMLSpanElement,
+  shareLanBtn: document.getElementById("share-lan-btn") as HTMLButtonElement,
+  shareCfBtn: document.getElementById("share-cf-btn") as HTMLButtonElement,
+  shareStopBtn: document.getElementById("share-stop-btn") as HTMLButtonElement,
+  shareErrorText: document.getElementById("share-error-text") as HTMLDivElement,
+  shareQrBox: document.getElementById("share-qr-box") as HTMLDivElement,
+  shareQrSvg: document.getElementById("share-qr-svg") as HTMLDivElement,
+  shareUrlText: document.getElementById("share-url-text") as HTMLElement,
+  shareCopyPayloadBtn: document.getElementById("share-copy-payload-btn") as HTMLButtonElement,
+  shareExpiryText: document.getElementById("share-expiry-text") as HTMLSpanElement,
+  optTailnetRow: document.getElementById("opt-tailnet-row") as HTMLLabelElement,
+  optTailnetAccess: document.getElementById("opt-tailnet-access") as HTMLInputElement,
   activityList: document.getElementById("activity-list") as HTMLDivElement,
   skillsList: document.getElementById("skills-list") as HTMLDivElement,
   customHookInput: document.getElementById("custom-hook-input") as HTMLTextAreaElement,
@@ -774,6 +799,128 @@ function renderSettingsValues(state: MediatorState): void {
   document.querySelectorAll<HTMLButtonElement>(".style-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.uiStyle === (state.uiStyle || "material"));
   });
+
+  document.querySelectorAll<HTMLButtonElement>(".role-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.role === state.role);
+  });
+  el.optTailnetRow.hidden = state.role !== "node";
+  el.optTailnetAccess.checked = state.tailnetAccessEnabled;
+}
+
+function renderDevices(state: MediatorState): void {
+  const isController = state.role === "controller";
+  el.tabDevices.hidden = !isController;
+  el.tabShare.hidden = isController;
+  if (!isController && activeTab === "devices") {
+    switchTab("activity");
+  }
+  if (isController && activeTab === "share") {
+    switchTab("devices");
+  }
+
+  const onlineDetected = state.devices.filter((d) => d.online && d.piMcpDetected).length;
+  el.devicesCount.textContent = String(onlineDetected);
+
+  const activePeer = state.devices.find((d) => d.id === state.activeDeviceId);
+  if (isController && state.activeDeviceId !== "local" && activePeer) {
+    el.activeDeviceBanner.hidden = false;
+    el.activeDeviceText.textContent = `Routing commands to ${activePeer.name} (${activePeer.os}, ${activePeer.transport})`;
+  } else {
+    el.activeDeviceBanner.hidden = true;
+  }
+
+  el.devicesList.innerHTML = "";
+  const makeDeviceRow = (peer: DevicePeer, isLocal: boolean) => {
+    const row = document.createElement("div");
+    const isActive = state.activeDeviceId === peer.id;
+    row.className = `device-row${isActive ? " is-active" : ""}`;
+
+    const info = document.createElement("div");
+    info.className = "device-info";
+    const top = document.createElement("div");
+    top.className = "skill-row-top";
+    const dot = document.createElement("span");
+    dot.className = `device-dot${peer.online ? " online" : ""}`;
+    const name = document.createElement("span");
+    name.className = "device-name";
+    name.textContent = peer.name;
+    const badge = document.createElement("span");
+    badge.className = "skill-source";
+    badge.textContent = `${peer.os} · ${peer.transport}`;
+    top.append(dot, name, badge);
+    const sub = document.createElement("div");
+    sub.className = "directive-path";
+    sub.textContent = isLocal
+      ? "Local workstation (outbound Controller)"
+      : `${peer.url}${peer.piMcpVersion ? ` · v${peer.piMcpVersion}` : ""}${peer.trusted ? " · trusted" : ""}`;
+    info.append(top, sub);
+
+    const actions = document.createElement("div");
+    actions.className = "skill-actions";
+    const useBtn = document.createElement("button");
+    useBtn.type = "button";
+    useBtn.className = isActive ? "compact-pill-btn is-active" : "tonal-btn";
+    useBtn.textContent = isActive ? "Active" : "Use";
+    useBtn.disabled = !isLocal && (!peer.online || !peer.piMcpDetected);
+    useBtn.addEventListener("click", async () => {
+      render(await window.piMcp.selectDevice(peer.id));
+    });
+    actions.append(useBtn);
+
+    if (!isLocal && peer.ephemeral) {
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "compact-pill-btn";
+      rmBtn.textContent = "Remove";
+      rmBtn.addEventListener("click", async () => {
+        render(await window.piMcp.removeDevice(peer.id));
+      });
+      actions.append(rmBtn);
+    }
+
+    row.append(info, actions);
+    return row;
+  };
+
+  el.devicesList.append(
+    makeDeviceRow(
+      {
+        id: "local",
+        name: "This PC",
+        url: state.connection.localUrl,
+        os: state.platform,
+        transport: "local",
+        online: true,
+        piMcpDetected: true,
+        trusted: true,
+      },
+      true,
+    ),
+  );
+
+  for (const peer of state.devices) {
+    el.devicesList.append(makeDeviceRow(peer, false));
+  }
+}
+
+function renderShare(state: MediatorState): void {
+  const s = state.shareSession;
+  el.shareStopBtn.hidden = !s.active;
+  el.shareErrorText.hidden = !s.error;
+  el.shareErrorText.textContent = s.error || "";
+  el.shareStatusTag.textContent = s.active ? `Live (${s.transport})` : "Idle";
+  el.shareQrBox.hidden = !s.active;
+  if (s.active) {
+    el.shareQrSvg.innerHTML = s.qrSvg;
+    el.shareUrlText.textContent = s.url;
+    el.shareCopyPayloadBtn.dataset.payload = s.payload;
+    const mins = Math.max(1, Math.round((s.expiresAt - Date.now()) / 60_000));
+    el.shareExpiryText.textContent = `Token expires in ~${mins} min or when Pi-MCP closes.`;
+  } else {
+    el.shareQrSvg.innerHTML = "";
+    el.shareUrlText.textContent = "";
+    el.shareExpiryText.textContent = "";
+  }
 }
 
 function render(state: MediatorState): void {
@@ -855,22 +1002,35 @@ function render(state: MediatorState): void {
   renderActivities(state.activities, state.sessionEstablished);
   renderSkills(state.skills, state.mutedSkills);
   renderInstructions(state);
+  renderDevices(state);
+  renderShare(state);
   renderSettingsValues(state);
 }
 
-function switchTab(tab: "activity" | "skills" | "instructions"): void {
+function switchTab(tab: "activity" | "skills" | "instructions" | "devices" | "share"): void {
   activeTab = tab;
   el.tabActivity.classList.toggle("active", tab === "activity");
   el.tabSkills.classList.toggle("active", tab === "skills");
   el.tabInstructions.classList.toggle("active", tab === "instructions");
+  el.tabDevices.classList.toggle("active", tab === "devices");
+  el.tabShare.classList.toggle("active", tab === "share");
   el.tabActivity.setAttribute("aria-selected", String(tab === "activity"));
   el.tabSkills.setAttribute("aria-selected", String(tab === "skills"));
   el.tabInstructions.setAttribute("aria-selected", String(tab === "instructions"));
+  el.tabDevices.setAttribute("aria-selected", String(tab === "devices"));
+  el.tabShare.setAttribute("aria-selected", String(tab === "share"));
   el.panelActivity.hidden = tab !== "activity";
   el.panelSkills.hidden = tab !== "skills";
   el.panelInstructions.hidden = tab !== "instructions";
+  el.panelDevices.hidden = tab !== "devices";
+  el.panelShare.hidden = tab !== "share";
   el.skillSearchInput.hidden = tab !== "skills";
   el.previewEstablishBtn.hidden = tab !== "instructions";
+  el.copyPairUrlBtn.hidden = tab !== "devices";
+  el.discoverDevicesBtn.hidden = tab !== "devices";
+  if (tab === "devices") {
+    void window.piMcp.discoverDevices().then((next) => render(next));
+  }
   if (currentState) {
     el.newSessionBtn.hidden =
       tab !== "activity" || (!currentState.sessionEstablished && currentState.activities.length === 0);
@@ -978,6 +1138,55 @@ document.querySelectorAll<HTMLButtonElement>(".seg-btn").forEach((btn) => {
 el.tabActivity.addEventListener("click", () => switchTab("activity"));
 el.tabSkills.addEventListener("click", () => switchTab("skills"));
 el.tabInstructions.addEventListener("click", () => switchTab("instructions"));
+el.tabDevices.addEventListener("click", () => switchTab("devices"));
+el.tabShare.addEventListener("click", () => switchTab("share"));
+
+el.discoverDevicesBtn.addEventListener("click", async () => {
+  render(await window.piMcp.discoverDevices());
+});
+
+el.copyPairUrlBtn.addEventListener("click", async () => {
+  if (!currentState) return;
+  const base = currentState.publicUrl || `http://127.0.0.1:3847`;
+  await window.piMcp.copyText(`${base.replace(/\/+$/, "")}/pair`);
+  flashButtonLabel(el.copyPairUrlBtn, "Copied");
+});
+
+el.activeDeviceResetBtn.addEventListener("click", async () => {
+  render(await window.piMcp.selectDevice("local"));
+});
+
+el.shareLanBtn.addEventListener("click", async () => {
+  el.shareStatusTag.textContent = "Starting LAN...";
+  render(await window.piMcp.startShareSession("lan"));
+});
+
+el.shareCfBtn.addEventListener("click", async () => {
+  el.shareStatusTag.textContent = "Starting Cloudflared...";
+  render(await window.piMcp.startShareSession("cloudflare"));
+});
+
+el.shareStopBtn.addEventListener("click", async () => {
+  render(await window.piMcp.stopShareSession());
+});
+
+el.shareCopyPayloadBtn.addEventListener("click", async () => {
+  const payload = el.shareCopyPayloadBtn.dataset.payload || "";
+  if (!payload) return;
+  await window.piMcp.copyText(payload);
+  flashButtonLabel(el.shareCopyPayloadBtn, "Copied");
+});
+
+el.optTailnetAccess.addEventListener("change", async () => {
+  render(await window.piMcp.setTailnetAccess(el.optTailnetAccess.checked));
+});
+
+document.querySelectorAll<HTMLButtonElement>(".role-pill").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const role = btn.dataset.role as DeviceRole;
+    render(await window.piMcp.setRole(role));
+  });
+});
 
 el.activityErrorsBtn.addEventListener("click", () => {
   activityErrorsOnly = !activityErrorsOnly;

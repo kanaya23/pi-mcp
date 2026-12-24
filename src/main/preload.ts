@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
+  DeviceRole,
   InstructionsConfig,
   MediatorState,
   PiMcpApi,
@@ -65,6 +66,17 @@ const api: PiMcpApi = {
   openFile: (filePath: string) => ipcRenderer.invoke("pi:openFile", filePath) as Promise<void>,
   openLogsFolder: () => ipcRenderer.invoke("pi:openLogsFolder") as Promise<void>,
   copyText: (text: string) => ipcRenderer.invoke("pi:copyText", text) as Promise<void>,
+  setRole: (role: DeviceRole) => ipcRenderer.invoke("pi:setRole", role) as Promise<MediatorState>,
+  setTailnetAccess: (enabled: boolean) =>
+    ipcRenderer.invoke("pi:setTailnetAccess", enabled) as Promise<MediatorState>,
+  discoverDevices: () => ipcRenderer.invoke("pi:discoverDevices") as Promise<MediatorState>,
+  selectDevice: (deviceId: string) =>
+    ipcRenderer.invoke("pi:selectDevice", deviceId) as Promise<MediatorState>,
+  removeDevice: (deviceId: string) =>
+    ipcRenderer.invoke("pi:removeDevice", deviceId) as Promise<MediatorState>,
+  startShareSession: (transport: "lan" | "cloudflare") =>
+    ipcRenderer.invoke("pi:startShareSession", transport) as Promise<MediatorState>,
+  stopShareSession: () => ipcRenderer.invoke("pi:stopShareSession") as Promise<MediatorState>,
   quitApp: () => ipcRenderer.invoke("pi:quitApp") as Promise<void>,
   onStateChange: (listener: (state: MediatorState) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: MediatorState) => listener(state);

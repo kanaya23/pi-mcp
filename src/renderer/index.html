@@ -67,6 +67,12 @@
       <button id="live-url-copy-btn" class="tonal-btn" type="button">Copy URL</button>
     </div>
 
+    <div id="active-device-banner" class="active-device-banner" aria-live="polite" hidden>
+      <span class="device-dot online"></span>
+      <span id="active-device-text" class="active-device-text"></span>
+      <button id="active-device-reset-btn" class="tonal-btn" type="button">Use This PC</button>
+    </div>
+
     <section class="security-section" aria-label="Security posture">
       <div class="segmented-group" role="radiogroup" aria-label="Security mode">
         <button class="seg-btn" type="button" role="radio" data-mode="turbo" aria-checked="false">
@@ -107,6 +113,12 @@
           <button id="tab-instructions" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-instructions">
             Instructions
           </button>
+          <button id="tab-devices" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-devices" hidden>
+            Devices <span id="devices-count" class="count-tag">0</span>
+          </button>
+          <button id="tab-share" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-share">
+            Share
+          </button>
         </div>
 
         <div class="tab-actions">
@@ -114,6 +126,8 @@
           <button id="new-session-btn" class="text-btn" type="button" hidden>New Session</button>
           <input id="skill-search-input" class="search-input" type="search" placeholder="Filter skills (/web-xray, ce...)" aria-label="Filter skills" hidden />
           <button id="preview-establish-btn" class="tonal-btn" type="button" hidden>Preview payload</button>
+          <button id="copy-pair-url-btn" class="text-btn" type="button" hidden>Copy /pair link</button>
+          <button id="discover-devices-btn" class="tonal-btn" type="button" hidden>Refresh</button>
         </div>
       </div>
 
@@ -154,6 +168,41 @@
               <button id="attach-md-btn" class="tonal-btn" type="button">Attach .md file</button>
             </div>
             <div id="directives-list" class="list-stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-devices" class="tab-panel" role="tabpanel" aria-labelledby="tab-devices" hidden>
+        <div id="devices-list" class="list-stack"></div>
+      </section>
+
+      <section id="panel-share" class="tab-panel" role="tabpanel" aria-labelledby="tab-share" hidden>
+        <div class="share-layout">
+          <div class="instr-block">
+            <div class="instr-block-head">
+              <div>
+                <h3 class="instr-title">Share for Quick Support</h3>
+                <p class="instr-sub">Generates a temporary in-memory token. Close or delete Pi-MCP to leave no trace.</p>
+              </div>
+              <span id="share-status-tag" class="skill-source">Idle</span>
+            </div>
+            <div class="share-actions">
+              <button id="share-lan-btn" class="tonal-btn" type="button">Share via LAN</button>
+              <button id="share-cf-btn" class="tonal-btn" type="button">Share via Cloudflared</button>
+              <button id="share-stop-btn" class="danger-outlined-btn" type="button" hidden>Stop Sharing</button>
+            </div>
+            <div id="share-error-text" class="share-error" hidden></div>
+            <div id="share-qr-box" class="share-qr-box" hidden>
+              <div id="share-qr-svg" class="share-qr-svg"></div>
+              <div class="share-qr-meta">
+                <p class="instr-sub">Open your permanent phone <code>/pair</code> bookmark and scan this QR code.</p>
+                <div class="copy-row">
+                  <code id="share-url-text" class="mono-box"></code>
+                  <button id="share-copy-payload-btn" class="tonal-btn" type="button">Copy code</button>
+                </div>
+                <span id="share-expiry-text" class="instr-meta"></span>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -219,6 +268,21 @@
             <button id="rearm-establish-btn" class="tonal-btn" type="button">New Session</button>
           </div>
         </div>
+
+        <hr class="divider" />
+
+        <div class="theme-row">
+          <span class="field-label">Device role</span>
+          <div class="theme-pills" role="radiogroup" aria-label="Device role">
+            <button class="role-pill" type="button" data-role="controller">Controller</button>
+            <button class="role-pill" type="button" data-role="node">Node</button>
+          </div>
+        </div>
+
+        <label id="opt-tailnet-row" class="switch-row">
+          <span>Allow Tailscale Controller access (<code>tailscale whois</code>)</span>
+          <input id="opt-tailnet-access" type="checkbox" />
+        </label>
 
         <hr class="divider" />
 

@@ -40,6 +40,110 @@ async function runTs(ts: string, args: string[], timeout = 25_000): Promise<{ co
   }
 }
 
+export interface TailscalePeerInfo {
+  id: string;
+  hostName: string;
+  dnsName: string;
+  ipv4: string;
+  os: string;
+  online: boolean;
+  active: boolean;
+  loginName?: string;
+}
+
+export interface TailscaleWhoisInfo {
+  nodeId: string;
+  nodeName: string;
+  hostName: string;
+  loginName: string;
+  displayName: string;
+}
+
+export function pickTailscaleIpv4(ips?: string[]): string {
+  if (!Array.isArray(ips)) return "";
+  for (const raw of ips) {
+    const ip = String(raw || "").trim();
+    if (/^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) return ip;
+  }
+  return "";
+}
+
+export function parseTailscaleStatusPeers(rawJson: string): {
+  selfIp: string;
+  selfDns: string;
+  selfLogin: string;
+  peers: TailscalePeerInfo[];
+} {
+  const parsed = JSON.parse(rawJson) as {
+    Self?: {
+      DNSName?: string;
+      TailscaleIPs?: string[];
+      UserID?: number | string;
+    };
+    User?: Record<string, { LoginName?: string; DisplayName?: string }>;
+    Peer?: Record<
+      string,
+      {
+        ID?: string;
+        HostName?: string;
+        DNSName?: string;
+        TailscaleIPs?: string[];
+        OS?: string;
+        Online?: boolean;
+        Active?: boolean;
+        UserID?: number | string;
+      }
+    >;
+  };
+
+  const users = parsed.User ?? {};
+  const selfUserId = parsed.Self?.UserID !== undefined ? String(parsed.Self.UserID) : "";
+  const selfLogin = (selfUserId && users[selfUserId]?.LoginName) || "";
+  const selfDns = (parsed.Self?.DNSName ?? "").replace(/\.+$/, "");
+  const selfIp = pickTailscaleIpv4(parsed.Self?.TailscaleIPs);
+
+  const peers: TailscalePeerInfo[] = [];
+  for (const [key, peer] of Object.entries(parsed.Peer ?? {})) {
+    if (!peer) continue;
+    const ipv4 = pickTailscaleIpv4(peer.TailscaleIPs);
+    if (!ipv4) continue;
+    const dnsName = (peer.DNSName ?? "").replace(/\.+$/, "");
+    const uid = peer.UserID !== undefined ? String(peer.UserID) : "";
+    const loginName = (uid && users[uid]?.LoginName) || "";
+    peers.push({
+      id: String(peer.ID || key),
+      hostName: String(peer.HostName || dnsName.split(".")[0] || ipv4),
+      dnsName,
+      ipv4,
+      os: String(peer.OS || "unknown").toLowerCase(),
+      online: Boolean(peer.Online),
+      active: Boolean(peer.Active),
+      ...(loginName ? { loginName } : {}),
+    });
+  }
+
+  return { selfIp, selfDns, selfLogin, peers };
+}
+
+export function parseTailscaleWhois(rawJson: string): TailscaleWhoisInfo | null {
+  if (!rawJson.trim()) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      Node?: { ID?: string | number; Name?: string; Hostinfo?: { Hostname?: string } };
+      UserProfile?: { LoginName?: string; DisplayName?: string };
+    };
+    const loginName = String(parsed.UserProfile?.LoginName ?? "").trim();
+    const nodeName = String(parsed.Node?.Name ?? "").replace(/\.+$/, "").trim();
+    const hostName = String(parsed.Node?.Hostinfo?.Hostname ?? "").trim();
+    const nodeId = String(parsed.Node?.ID ?? "").trim();
+    const displayName = String(parsed.UserProfile?.DisplayName ?? "").trim();
+    if (!loginName && !nodeName && !nodeId) return null;
+    return { nodeId, nodeName, hostName, loginName, displayName };
+  } catch {
+    return null;
+  }
+}
+
 export class TailscaleManager {
   private tsPath: string | null = null;
   private displacedTarget = "";
@@ -81,6 +185,44 @@ export class TailscaleManager {
       throw new Error("Could not detect Tailscale MagicDNS name. Enable MagicDNS in Tailscale.");
     }
     return dns;
+  }
+
+  public async getStatusSnapshot(): Promise<{
+    selfIp: string;
+    selfDns: string;
+    selfLogin: string;
+    peers: TailscalePeerInfo[];
+  }> {
+    const ts = this._cli();
+    const res = await runTs(ts, ["status", "--json"], 8_000);
+    if (res.code !== 0 || !res.stdout.trim()) {
+      throw new Error(res.stderr.trim() || "Tailscale is not running or not signed in.");
+    }
+    return parseTailscaleStatusPeers(res.stdout);
+  }
+
+  public async getSelfTailscaleIp(): Promise<string> {
+    const snap = await this.getStatusSnapshot();
+    return snap.selfIp;
+  }
+
+  public async getSelfLoginName(): Promise<string> {
+    const snap = await this.getStatusSnapshot();
+    return snap.selfLogin;
+  }
+
+  public async getTailscalePeers(): Promise<TailscalePeerInfo[]> {
+    const snap = await this.getStatusSnapshot();
+    return snap.peers;
+  }
+
+  public async whoisIp(ip: string): Promise<TailscaleWhoisInfo | null> {
+    const cleanIp = String(ip || "").replace(/^::ffff:/i, "").trim();
+    if (!cleanIp) return null;
+    const ts = this._cli();
+    const res = await runTs(ts, ["whois", "--json", cleanIp], 5_000);
+    if (res.code !== 0 || !res.stdout.trim()) return null;
+    return parseTailscaleWhois(res.stdout);
   }
 
   private async _serveHandlers(): Promise<Record<string, string>> {

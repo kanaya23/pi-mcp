@@ -13,7 +13,9 @@ import { FlightRecorder } from "../src/main/flight_recorder";
 import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src/main/security";
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
+import { parseTailscaleStatusPeers, parseTailscaleWhois, pickTailscaleIpv4 } from "../src/main/tailscale";
 import { getLinuxEnv, getWindowsEnv } from "../src/main/tools";
+import { decodePairingPayload, encodePairingPayload, renderQrSvg } from "../src/shared/pairing";
 import {
   checkTcpReachable,
   detectNgrokFatalError,
@@ -1622,5 +1624,259 @@ test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and pr
     await tm.stop();
   } finally {
     fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test("tailscale status & whois parsers handle peers, IPv4, DNS trimming, and auth", () => {
+  const sampleStatus = JSON.stringify({
+    Self: {
+      DNSName: "pc.tail123.ts.net.",
+      TailscaleIPs: ["fd7a:115c::1", "100.64.1.10"],
+      UserID: 1,
+    },
+    User: {
+      "1": { LoginName: "owner@example.com", DisplayName: "Owner" },
+      "2": { LoginName: "friend@example.com", DisplayName: "Friend" },
+    },
+    Peer: {
+      "nodekey:a": {
+        ID: "n1",
+        HostName: "debian-vm",
+        DNSName: "debian-vm.tail123.ts.net.",
+        TailscaleIPs: ["100.64.2.20", "fd7a:115c::2"],
+        OS: "Linux",
+        Online: true,
+        Active: true,
+        UserID: 1,
+      },
+      "nodekey:b": {
+        ID: "n2",
+        HostName: "friend-laptop",
+        DNSName: "friend-laptop.tail123.ts.net.",
+        TailscaleIPs: ["100.64.3.30"],
+        OS: "windows",
+        Online: false,
+        Active: false,
+        UserID: 2,
+      },
+    },
+  });
+
+  assert.equal(pickTailscaleIpv4(["fd7a::1", "100.64.9.9"]), "100.64.9.9");
+  const snap = parseTailscaleStatusPeers(sampleStatus);
+  assert.equal(snap.selfIp, "100.64.1.10");
+  assert.equal(snap.selfDns, "pc.tail123.ts.net");
+  assert.equal(snap.selfLogin, "owner@example.com");
+  assert.equal(snap.peers.length, 2);
+  assert.equal(snap.peers[0].os, "linux");
+  assert.equal(snap.peers[0].loginName, "owner@example.com");
+  assert.equal(snap.peers[1].online, false);
+
+  const whois = parseTailscaleWhois(
+    JSON.stringify({
+      Node: { ID: "n1", Name: "pc.tail123.ts.net.", Hostinfo: { Hostname: "pc" } },
+      UserProfile: { LoginName: "owner@example.com", DisplayName: "Owner" },
+    }),
+  );
+  assert.ok(whois);
+  assert.equal(whois.loginName, "owner@example.com");
+  assert.equal(whois.nodeName, "pc.tail123.ts.net");
+  assert.equal(parseTailscaleWhois(""), null);
+});
+
+test("pairing payload codec & offline SVG QR encoder round-trip cleanly", () => {
+  const code = encodePairingPayload({
+    v: 1,
+    url: "http://192.168.1.44:3847/",
+    token: "tok_ephemeral_1234567890",
+    name: "Debian VM",
+    os: "linux",
+    transport: "lan",
+    deviceId: "dev-abc",
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.match(code, /^pi-mcp:\/\/pair#v1\./);
+
+  const decoded = decodePairingPayload(code);
+  assert.equal(decoded.url, "http://192.168.1.44:3847");
+  assert.equal(decoded.token, "tok_ephemeral_1234567890");
+  assert.equal(decoded.transport, "lan");
+  assert.equal(decoded.name, "Debian VM");
+
+  const expiredCode = encodePairingPayload({
+    v: 1,
+    url: "http://192.168.1.44:3847",
+    token: "tok_expired_1234567890",
+    name: "Old",
+    os: "linux",
+    transport: "lan",
+    expiresAt: Date.now() - 1000,
+  });
+  assert.throws(() => decodePairingPayload(expiredCode), /expired/i);
+  assert.throws(() => decodePairingPayload("not-a-code"), /unrecognized/i);
+
+  const svg = renderQrSvg(code, 220);
+  assert.match(svg, /^<svg /);
+  assert.match(svg, /<\/svg>$/);
+  assert.match(svg, /<path d="M/);
+});
+
+test("controller/node role, whois gate, ephemeral token, /pair claim, and RPC proxy", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pimcp-mesh-"));
+  const ctrlData = path.join(tmpRoot, "ctrl");
+  const nodeData = path.join(tmpRoot, "node");
+  const wsDir = path.join(tmpRoot, "ws");
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(path.join(wsDir, "hello.txt"), "from-remote-node", "utf-8");
+
+  const ctrlCfg = new Config({ dataDir: ctrlData, rootDir: wsDir, port: 0, role: "controller" });
+  const nodeCfg = new Config({ dataDir: nodeData, rootDir: wsDir, port: 0, role: "node" });
+  assert.equal(ctrlCfg.role, "controller");
+  assert.equal(nodeCfg.role, "node");
+
+  // Controller must never allow tailnetAccessEnabled
+  ctrlCfg.setTailnetAccessEnabled(true);
+  assert.equal(ctrlCfg.tailnetAccessEnabled, false);
+
+  let fakeCallerLogin = "owner@example.com";
+  const ctrlServer = new PiMCPServer({
+    config: ctrlCfg,
+    skills: new SkillRegistry({ workspaceRoot: wsDir, includeGlobalAgentsSkills: false }),
+    approvals: new ApprovalManager(),
+  });
+  const nodeServer = new PiMCPServer({
+    config: nodeCfg,
+    skills: new SkillRegistry({ workspaceRoot: wsDir, includeGlobalAgentsSkills: false }),
+    approvals: new ApprovalManager(),
+    whoisFn: async () => ({
+      nodeId: "n-ctrl",
+      nodeName: "pc.tail.ts.net",
+      hostName: "pc",
+      loginName: fakeCallerLogin,
+      displayName: "Caller",
+    }),
+    selfLoginFn: async () => "owner@example.com",
+  });
+
+  try {
+    const ctrlPort = await ctrlServer.start();
+    const nodePort = await nodeServer.start();
+
+    // Enriched /health check
+    const healthRes = await httpReq(nodePort, "GET", "/health");
+    assert.equal(healthRes.status, 200);
+    const healthJson = JSON.parse(healthRes.body.toString("utf-8")) as Record<string, unknown>;
+    assert.equal(healthJson.role, "node");
+    assert.equal(typeof healthJson.hostname, "string");
+    assert.equal(typeof healthJson.device_id, "string");
+    assert.equal(healthJson.os, process.platform);
+
+    // Controller refuses inbound remote listener
+    await assert.rejects(() => ctrlServer.startRemoteListener("127.0.0.1", "tailscale", 0), /Controller role/);
+
+    // Node tailscale listener allows same-account whois & blocks foreign account
+    const tsPort = await nodeServer.startRemoteListener("127.0.0.1", "tailscale", 0);
+    fakeCallerLogin = "owner@example.com";
+    const allowedRpc = await rpc(tsPort, "", "tools/list");
+    assert.equal(allowedRpc.status, 200);
+    assert.ok(Array.isArray((allowedRpc.json.result as { tools?: unknown[] }).tools));
+
+    fakeCallerLogin = "stranger@example.com";
+    const deniedRpc = await rpc(tsPort, "", "tools/list");
+    assert.equal(deniedRpc.status, 403);
+    await nodeServer.stopRemoteListener();
+
+    // Ephemeral share token works then revokes cleanly
+    const share = nodeServer.issueEphemeralShareToken(60_000);
+    const pairCode = encodePairingPayload({
+      v: 1,
+      url: `http://127.0.0.1:${nodePort}`,
+      token: share.token,
+      name: "Test Laptop",
+      os: process.platform,
+      transport: "lan",
+      deviceId: nodeCfg.deviceId,
+      expiresAt: share.expiresAt,
+    });
+
+    // Unauthenticated /pair/claim -> 401
+    const unauthClaim = await httpReq(
+      ctrlPort,
+      "POST",
+      "/pair/claim",
+      JSON.stringify({ code: pairCode }),
+      { "Content-Type": "application/json" },
+    );
+    assert.equal(unauthClaim.status, 401);
+
+    // Authenticated /pair page + unlock + claim
+    const pairPage = await httpReq(ctrlPort, "GET", "/pair");
+    assert.equal(pairPage.status, 200);
+    assert.match(pairPage.body.toString("utf-8"), /Unlock Scanner/);
+
+    const unlockRes = await httpReq(
+      ctrlPort,
+      "POST",
+      "/pair/unlock",
+      `password=${encodeURIComponent(ctrlCfg.adminPassword)}`,
+      { "Content-Type": "application/x-www-form-urlencoded" },
+    );
+    assert.equal(unlockRes.status, 303);
+    const rawCookie = String(unlockRes.headers["set-cookie"]?.[0] || "").split(";")[0];
+    assert.match(rawCookie, /^pi_pair_session=/);
+
+    const claimRes = await httpReq(
+      ctrlPort,
+      "POST",
+      "/pair/claim",
+      JSON.stringify({ code: pairCode }),
+      { "Content-Type": "application/json", Cookie: rawCookie },
+    );
+    assert.equal(claimRes.status, 200);
+    const claimed = JSON.parse(claimRes.body.toString("utf-8")) as { ok: boolean; device: { id: string; name: string } };
+    assert.equal(claimed.ok, true);
+    assert.equal(claimed.device.name, "Test Laptop");
+
+    // Select claimed Node on Controller & proxy tools/call
+    ctrlCfg.setActiveDeviceId(claimed.device.id);
+    const est = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", {
+      name: "establish",
+      arguments: {},
+    });
+    assert.equal(est.status, 200);
+    assert.equal(nodeServer.sessionEstablished, true);
+
+    const readProxied = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", {
+      name: "read",
+      arguments: { path: "hello.txt" },
+    });
+    assert.equal(readProxied.status, 200);
+    const txt = JSON.stringify(readProxied.json);
+    assert.match(txt, /from-remote-node/);
+
+    // Loop guard blocks re-proxying when X-Pi-MCP-Hop: 1 is present
+    const loopRes = await httpReq(
+      ctrlPort,
+      "POST",
+      "/mcp",
+      JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+      {
+        Authorization: `Bearer ${ctrlCfg.bearerToken}`,
+        "Content-Type": "application/json",
+        "X-Pi-MCP-Hop": "1",
+      },
+    );
+    assert.equal(loopRes.status, 200);
+    assert.match(loopRes.body.toString("utf-8"), /Proxy hop loop/);
+
+    // Revoking ephemeral token immediately blocks Node access
+    nodeServer.revokeEphemeralShareToken();
+    const afterRevoke = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/list");
+    assert.equal(afterRevoke.status, 200);
+    assert.match(JSON.stringify(afterRevoke.json), /HTTP 401/);
+  } finally {
+    await ctrlServer.stop();
+    await nodeServer.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

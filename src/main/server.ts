@@ -1,12 +1,16 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import type { ActivityEntry, ActivityOutcome } from "../shared/types";
+import { decodePairingPayload } from "../shared/pairing";
 import { Config } from "./config";
+import { DeviceRegistry, probeDeviceHealth, proxyMcpRpc, renderPairPageHtml } from "./devices";
 import { FlightRecorder } from "./flight_recorder";
 import { OAuthStore } from "./oauth";
 import { ApprovalManager, evaluateToolCall } from "./security";
 import { SkillRegistry } from "./skills";
+import { TailscaleManager, type TailscaleWhoisInfo } from "./tailscale";
 import { PiToolset, type ToolResult } from "./tools";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -64,6 +68,7 @@ export class PiMCPServer {
   public readonly skills: SkillRegistry;
   public readonly toolset: PiToolset;
   public readonly approvals: ApprovalManager;
+  public readonly deviceRegistry = new DeviceRegistry();
 
   public workspaceEpoch = 1;
   public sessionEstablished = false;
@@ -73,15 +78,27 @@ export class PiMCPServer {
   private readonly sessionAllowedDirs = new Set<string>();
   private readonly sessionCreatedFiles = new Set<string>();
   private readonly activities: ActivityEntry[] = [];
+  private readonly pairCookies = new Set<string>();
   private readonly httpServer: http.Server;
+  private remoteServer: http.Server | null = null;
+  private remoteBindIp = "";
+  private remoteBindMode: "tailscale" | "lan" | "" = "";
+  private ephemeralShareToken = "";
+  private ephemeralShareExpiresAt = 0;
+  private readonly whoisFn: (ip: string) => Promise<TailscaleWhoisInfo | null>;
+  private readonly selfLoginFn: () => Promise<string>;
   private readonly onActivityChange?: () => void;
+  private readonly onDevicesChange?: () => void;
 
   constructor(opts: {
     config: Config;
     skills: SkillRegistry;
     approvals: ApprovalManager;
     recorder?: FlightRecorder;
+    whoisFn?: (ip: string) => Promise<TailscaleWhoisInfo | null>;
+    selfLoginFn?: () => Promise<string>;
     onActivityChange?: () => void;
+    onDevicesChange?: () => void;
   }) {
     this.config = opts.config;
     this.skills = opts.skills;
@@ -89,7 +106,11 @@ export class PiMCPServer {
     this.recorder = opts.recorder;
     this.oauth = new OAuthStore(this.config);
     this.toolset = new PiToolset(this.config, this.skills, this.recorder, opts.onActivityChange);
+    const tsFallback = new TailscaleManager();
+    this.whoisFn = opts.whoisFn ?? ((ip) => tsFallback.whoisIp(ip));
+    this.selfLoginFn = opts.selfLoginFn ?? (() => tsFallback.getSelfLoginName());
     this.onActivityChange = opts.onActivityChange;
+    this.onDevicesChange = opts.onDevicesChange;
 
     this.httpServer = http.createServer((req, res) => {
       this._handleRequest(req, res).catch((err) => {
@@ -131,9 +152,87 @@ export class PiMCPServer {
     this.toolset.killAllTasks();
     this.approvals.cancelAll("Pi-MCP Mediator stopped.");
     this.sseStreams.clear();
-    return new Promise((resolve) => {
+    this.revokeEphemeralShareToken();
+    const stopRemote = this.stopRemoteListener();
+    const stopMain = new Promise<void>((resolve) => {
       this.httpServer.close(() => resolve());
       this.httpServer.closeAllConnections?.();
+    });
+    return Promise.all([stopRemote, stopMain]).then(() => undefined);
+  }
+
+  public getRemoteBindInfo(): { ip: string; mode: "tailscale" | "lan" | "" } {
+    return { ip: this.remoteBindIp, mode: this.remoteBindMode };
+  }
+
+  public issueEphemeralShareToken(ttlMs = 4 * 60 * 60 * 1000): { token: string; expiresAt: number } {
+    this.ephemeralShareToken = crypto.randomBytes(24).toString("base64url");
+    this.ephemeralShareExpiresAt = Date.now() + ttlMs;
+    return { token: this.ephemeralShareToken, expiresAt: this.ephemeralShareExpiresAt };
+  }
+
+  public revokeEphemeralShareToken(): void {
+    this.ephemeralShareToken = "";
+    this.ephemeralShareExpiresAt = 0;
+  }
+
+  public hasValidEphemeralToken(authHeader: string): boolean {
+    if (!this.ephemeralShareToken || Date.now() > this.ephemeralShareExpiresAt) return false;
+    if (!authHeader.startsWith("Bearer ")) return false;
+    const provided = Buffer.from(authHeader.slice(7).trim(), "utf-8");
+    const expected = Buffer.from(this.ephemeralShareToken, "utf-8");
+    if (provided.length !== expected.length) return false;
+    return crypto.timingSafeEqual(provided, expected);
+  }
+
+  public async startRemoteListener(
+    bindIp: string,
+    mode: "tailscale" | "lan",
+    port = this.config.port,
+  ): Promise<number> {
+    if (this.config.role !== "node") {
+      throw new Error("Controller role cannot open an inbound remote listener. Switch role to Node first.");
+    }
+    await this.stopRemoteListener();
+    const srv = http.createServer((req, res) => {
+      this._handleRequest(req, res, mode).catch((err) => {
+        if (!res.headersSent) {
+          this._sendJson(req, res, 500, {
+            error: "internal_error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      });
+    });
+    srv.on("connection", (socket) => socket.on("error", () => undefined));
+    srv.on("clientError", (_err, socket) => {
+      if (!socket.destroyed) socket.destroy();
+    });
+
+    const boundPort = await new Promise<number>((resolve, reject) => {
+      const onErr = (err: Error) => reject(err);
+      srv.once("error", onErr);
+      srv.listen(port, bindIp, () => {
+        srv.off("error", onErr);
+        const addr = srv.address();
+        resolve(typeof addr === "object" && addr ? addr.port : port);
+      });
+    });
+    this.remoteServer = srv;
+    this.remoteBindIp = bindIp;
+    this.remoteBindMode = mode;
+    return boundPort;
+  }
+
+  public stopRemoteListener(): Promise<void> {
+    const srv = this.remoteServer;
+    this.remoteServer = null;
+    this.remoteBindIp = "";
+    this.remoteBindMode = "";
+    if (!srv) return Promise.resolve();
+    return new Promise((resolve) => {
+      srv.close(() => resolve());
+      srv.closeAllConnections?.();
     });
   }
 
@@ -148,6 +247,7 @@ export class PiMCPServer {
   public resetSession(): number {
     this.workspaceEpoch += 1;
     this.sessionEstablished = false;
+    this.deviceRegistry.clearAllEstablished();
     this.sessionAllowedDirs.clear();
     this.sessionCreatedFiles.clear();
     this.activities.length = 0;
@@ -259,10 +359,48 @@ export class PiMCPServer {
     );
   }
 
-  private _requireAuth(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+  private _hasValidPairCookie(req: http.IncomingMessage): boolean {
+    const cookieHeader = String(req.headers.cookie || "");
+    for (const part of cookieHeader.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx < 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k === "pi_pair_session" && this.pairCookies.has(v)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async _requireAuth(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    listenerMode?: "tailscale" | "lan",
+  ): Promise<boolean> {
     const authHeader = String(req.headers.authorization || "");
-    if (this.oauth.validateBearer(authHeader)) {
+    if (this.oauth.validateBearer(authHeader) || this.hasValidEphemeralToken(authHeader)) {
       return true;
+    }
+    if (listenerMode === "tailscale" && this.config.role === "node") {
+      const remoteIp = String(req.socket.remoteAddress || "").replace(/^::ffff:/i, "");
+      const caller = await this.whoisFn(remoteIp).catch(() => null);
+      const selfLogin = (await this.selfLoginFn().catch(() => "")).toLowerCase();
+      const callerLogin = (caller?.loginName || "").toLowerCase();
+      const allowedBySelf = Boolean(selfLogin && callerLogin && callerLogin === selfLogin);
+      const allowedByList = Boolean(
+        callerLogin && this.config.trustedControllerLogins.includes(callerLogin),
+      );
+      if (allowedBySelf || allowedByList) {
+        return true;
+      }
+      this._sendJson(req, res, 403, {
+        error: "tailnet_forbidden",
+        message: caller
+          ? `Tailscale caller ${caller.loginName || caller.nodeName} is not authorized to control this Node.`
+          : "Could not verify Tailscale caller identity via tailscale whois.",
+      });
+      return false;
     }
     const origin = this._publicOrigin(req);
     const wwwAuth = `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource", scope="mcp:tools"`;
@@ -276,7 +414,11 @@ export class PiMCPServer {
     return false;
   }
 
-  private async _handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  private async _handleRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    listenerMode?: "tailscale" | "lan",
+  ): Promise<void> {
     res.on("error", () => undefined);
 
     const parsed = new URL(req.url || "/", "http://localhost");
@@ -310,6 +452,10 @@ export class PiMCPServer {
           name: "pi-mcp",
           version: SERVER_VERSION,
           status: "ok",
+          device_id: this.config.deviceId,
+          hostname: os.hostname(),
+          os: process.platform,
+          role: this.config.role,
           mcp_url: `${origin}/mcp`,
           auth_mode: this.config.authMode,
           security_mode: this.config.securityMode,
@@ -318,6 +464,12 @@ export class PiMCPServer {
           tools: this.toolset.listTools().map((t) => t.name),
           skills: this.skills.listSkills().map((s) => s.name),
         });
+        return;
+      }
+
+      if (pathname === "/pair") {
+        const unlocked = this._hasValidPairCookie(req);
+        this._sendBytes(req, res, 200, renderPairPageHtml(unlocked, os.hostname()), "text/html; charset=utf-8");
         return;
       }
 
@@ -348,7 +500,7 @@ export class PiMCPServer {
       }
 
       if (pathname === "/mcp") {
-        if (!this._requireAuth(req, res)) return;
+        if (!(await this._requireAuth(req, res, listenerMode))) return;
         const accept = String(req.headers.accept || "");
         if (!accept.includes("text/event-stream")) {
           this._sendJson(req, res, 405, {
@@ -394,7 +546,7 @@ export class PiMCPServer {
 
     if (req.method === "DELETE") {
       if (pathname === "/mcp") {
-        if (!this._requireAuth(req, res)) return;
+        if (!(await this._requireAuth(req, res, listenerMode))) return;
         const sid = String(req.headers["mcp-session-id"] || "");
         if (sid) {
           this.sessions.delete(sid);
@@ -490,9 +642,71 @@ export class PiMCPServer {
         return;
       }
 
+      if (pathname === "/pair/unlock") {
+        const raw = (await readRequestBody(req)).toString("utf-8");
+        const sp = new URLSearchParams(raw);
+        const password = sp.get("password") || "";
+        if (!this.oauth.verifyAdminPassword(password)) {
+          this._sendBytes(
+            req,
+            res,
+            403,
+            renderPairPageHtml(false, os.hostname()),
+            "text/html; charset=utf-8",
+          );
+          return;
+        }
+        const sid = crypto.randomBytes(24).toString("base64url");
+        this.pairCookies.add(sid);
+        const isHttps = String(req.headers["x-forwarded-proto"] || "").includes("https") || origin.startsWith("https://");
+        const cookie = `pi_pair_session=${sid}; Path=/pair; HttpOnly; SameSite=Strict${isHttps ? "; Secure" : ""}`;
+        this._sendBytes(req, res, 303, Buffer.alloc(0), "text/plain", {
+          Location: "/pair",
+          "Set-Cookie": cookie,
+        });
+        return;
+      }
+
+      if (pathname === "/pair/claim") {
+        const authHeader = String(req.headers.authorization || "");
+        if (!this._hasValidPairCookie(req) && !this.oauth.validateBearer(authHeader)) {
+          this._sendJson(req, res, 401, { error: "unauthorized", message: "Unlock /pair or provide Bearer token." });
+          return;
+        }
+        if (this.config.role !== "controller") {
+          this._sendJson(req, res, 400, { error: "not_controller", message: "Switch this Pi-MCP instance to Controller role first." });
+          return;
+        }
+        const raw = (await readRequestBody(req)).toString("utf-8");
+        let code = "";
+        try {
+          const parsedBody = JSON.parse(raw || "{}") as { code?: string };
+          code = String(parsedBody.code || "");
+        } catch {
+          this._sendJson(req, res, 400, { error: "invalid_json", message: "Expected JSON body with { code }." });
+          return;
+        }
+        let payload;
+        try {
+          payload = decodePairingPayload(code);
+        } catch (err) {
+          this._sendJson(req, res, 400, {
+            error: "invalid_pairing_code",
+            message: err instanceof Error ? err.message : String(err),
+          });
+          return;
+        }
+        const health = await probeDeviceHealth(payload.url, 3_500);
+        const device = this.deviceRegistry.upsertClaimedDevice(payload, health.ok ? health : undefined);
+        this.onDevicesChange?.();
+        this.onActivityChange?.();
+        this._sendJson(req, res, 200, { ok: true, device, reachable: health.ok });
+        return;
+      }
+
       if (pathname === "/mcp") {
-        if (!this._requireAuth(req, res)) return;
-        await this._handleMcpPost(req, res);
+        if (!(await this._requireAuth(req, res, listenerMode))) return;
+        await this._handleMcpPost(req, res, listenerMode);
         return;
       }
 
@@ -503,7 +717,12 @@ export class PiMCPServer {
     this._sendJson(req, res, 405, { error: `Method not allowed: ${req.method}` });
   }
 
-  private async _handleMcpPost(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  private async _handleMcpPost(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    _listenerMode?: "tailscale" | "lan",
+  ): Promise<void> {
+    const isProxiedHop = String(req.headers["x-pi-mcp-hop"] || "") === "1";
     const raw = (await readRequestBody(req)).toString("utf-8");
     this.recorder?.boundary("http_ingress", {
       method: req.method,
@@ -531,7 +750,7 @@ export class PiMCPServer {
 
     if (Array.isArray(payload)) {
       const results = await Promise.all(
-        payload.map((item) => this._dispatchRpc(item as Record<string, unknown>)),
+        payload.map((item) => this._dispatchRpc(item as Record<string, unknown>, isProxiedHop)),
       );
       const responses: unknown[] = [];
       const extraHeaders: Record<string, string> = {};
@@ -560,7 +779,7 @@ export class PiMCPServer {
       return;
     }
 
-    const { response, headers } = await this._dispatchRpc(payload as Record<string, unknown>);
+    const { response, headers } = await this._dispatchRpc(payload as Record<string, unknown>, isProxiedHop);
     if (response === null) {
       this.recorder?.boundary("http_egress", { status: 202 });
       this._sendBytes(req, res, 202, Buffer.alloc(0), "text/plain", headers);
@@ -572,12 +791,86 @@ export class PiMCPServer {
 
   private async _dispatchRpc(
     rpc: Record<string, unknown>,
+    isProxiedHop = false,
   ): Promise<{ response: Record<string, unknown> | null; headers: Record<string, string> }> {
     const method = String(rpc.method || "");
     const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<string, unknown>;
     const reqId = rpc.id;
     const isNotification = !("id" in rpc);
     const headers: Record<string, string> = {};
+
+    const proxyable =
+      method === "tools/list" ||
+      method === "tools/call" ||
+      method === "prompts/list" ||
+      method === "prompts/get";
+    if (
+      proxyable &&
+      this.config.role === "controller" &&
+      this.config.activeDeviceId &&
+      this.config.activeDeviceId !== "local"
+    ) {
+      if (isProxiedHop) {
+        return {
+          response: isNotification
+            ? null
+            : {
+                jsonrpc: "2.0",
+                id: reqId,
+                error: { code: -32001, message: "Proxy hop loop detected (X-Pi-MCP-Hop)." },
+              },
+          headers,
+        };
+      }
+      const targetRec = this.deviceRegistry.getRecord(this.config.activeDeviceId);
+      if (!targetRec) {
+        return {
+          response: isNotification
+            ? null
+            : {
+                jsonrpc: "2.0",
+                id: reqId,
+                error: { code: -32002, message: `Selected remote device is no longer available (${this.config.activeDeviceId}).` },
+              },
+          headers,
+        };
+      }
+      try {
+        const forwarded = await proxyMcpRpc(targetRec.peer.url, rpc, {
+          bearerToken: targetRec.bearerToken,
+        });
+        if (forwarded.status >= 400) {
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: "2.0",
+                  id: reqId,
+                  error: {
+                    code: -32003,
+                    message: `Remote device ${targetRec.peer.name} returned HTTP ${forwarded.status}.`,
+                  },
+                },
+            headers,
+          };
+        }
+        return { response: isNotification ? null : forwarded.body, headers };
+      } catch (err) {
+        return {
+          response: isNotification
+            ? null
+            : {
+                jsonrpc: "2.0",
+                id: reqId,
+                error: {
+                  code: -32004,
+                  message: `Could not reach remote device ${targetRec.peer.name}: ${err instanceof Error ? err.message : String(err)}`,
+                },
+              },
+          headers,
+        };
+      }
+    }
 
     if (method === "notifications/initialized") {
       return { response: null, headers };

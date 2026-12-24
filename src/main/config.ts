@@ -2,7 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { InstructionsConfig, SecurityMode, ThemeMode, TunnelProvider, UiStyle } from "../shared/types";
+import type {
+  DeviceRole,
+  InstructionsConfig,
+  SecurityMode,
+  ThemeMode,
+  TunnelProvider,
+  UiStyle,
+} from "../shared/types";
 
 export interface MediatorConfigOptions {
   host?: string;
@@ -21,6 +28,10 @@ export interface MediatorConfigOptions {
   ngrokDomain?: string;
   theme?: ThemeMode;
   uiStyle?: UiStyle;
+  role?: DeviceRole;
+  tailnetAccessEnabled?: boolean;
+  trustedControllerLogins?: string[];
+  activeDeviceId?: string;
 }
 
 interface StoredCredentials {
@@ -29,6 +40,7 @@ interface StoredCredentials {
   admin_password?: string;
   bearer_token?: string;
   ngrok_auth_token?: string;
+  device_id?: string;
 }
 
 interface StoredPrefs {
@@ -47,6 +59,10 @@ interface StoredPrefs {
   ngrokDomain?: string;
   theme?: ThemeMode;
   uiStyle?: UiStyle;
+  role?: DeviceRole;
+  tailnetAccessEnabled?: boolean;
+  trustedControllerLogins?: string[];
+  activeDeviceId?: string;
 }
 
 function sanitizeDomain(raw: string): string {
@@ -119,6 +135,11 @@ export class Config {
   public bearerToken = "";
   public ngrokAuthToken = "";
   public ngrokDomain = "";
+  public deviceId = "";
+  public role: DeviceRole = "node";
+  public tailnetAccessEnabled = false;
+  public trustedControllerLogins: string[] = [];
+  public activeDeviceId = "local";
 
   private readonly _persistPrefs: boolean;
 
@@ -151,6 +172,23 @@ export class Config {
     const validUiStyles: UiStyle[] = ["material", "swiss-cli", "powerline"];
     const candidateUiStyle = opts.uiStyle ?? prefs.uiStyle ?? "material";
     this.uiStyle = validUiStyles.includes(candidateUiStyle) ? candidateUiStyle : "material";
+    const candidateRole: DeviceRole =
+      opts.role ??
+      (process.env.PI_MCP_ROLE === "controller" || process.env.PI_MCP_ROLE === "node"
+        ? process.env.PI_MCP_ROLE
+        : prefs.role ?? "node");
+    this.role = candidateRole === "controller" ? "controller" : "node";
+    this.tailnetAccessEnabled = opts.tailnetAccessEnabled ?? prefs.tailnetAccessEnabled ?? false;
+    this.trustedControllerLogins = Array.isArray(opts.trustedControllerLogins ?? prefs.trustedControllerLogins)
+      ? Array.from(
+          new Set(
+            (opts.trustedControllerLogins ?? prefs.trustedControllerLogins ?? [])
+              .map((s) => String(s).trim().toLowerCase())
+              .filter(Boolean),
+          ),
+        )
+      : [];
+    this.activeDeviceId = String(opts.activeDeviceId ?? prefs.activeDeviceId ?? "local").trim() || "local";
     this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
     this.workspaceBoundaries =
       prefs.workspaceBoundaries && typeof prefs.workspaceBoundaries === "object"
@@ -268,6 +306,10 @@ export class Config {
       ngrokDomain: this.ngrokDomain,
       theme: this.theme,
       uiStyle: this.uiStyle,
+      role: this.role,
+      tailnetAccessEnabled: this.tailnetAccessEnabled,
+      trustedControllerLogins: this.trustedControllerLogins,
+      activeDeviceId: this.activeDeviceId,
     };
     atomicWriteJson(this.prefsPath, payload);
   }
@@ -278,6 +320,7 @@ export class Config {
       client_secret: this.clientSecret,
       admin_password: this.adminPassword,
       bearer_token: this.bearerToken,
+      device_id: this.deviceId,
       ...(this.ngrokAuthToken ? { ngrok_auth_token: this.ngrokAuthToken } : {}),
     };
     atomicWriteJson(this.configPath, newData);
@@ -309,6 +352,10 @@ export class Config {
       process.env.PI_MCP_BEARER_TOKEN ||
       saved.bearer_token ||
       tokenUrlSafe(32);
+    this.deviceId =
+      process.env.PI_MCP_DEVICE_ID ||
+      saved.device_id ||
+      `dev-${tokenHex(8)}`;
     this.ngrokAuthToken = (
       overrideNgrokToken ??
       (process.env.NGROK_AUTHTOKEN || saved.ngrok_auth_token || "")
@@ -319,6 +366,7 @@ export class Config {
       saved.client_secret !== this.clientSecret ||
       saved.admin_password !== this.adminPassword ||
       saved.bearer_token !== this.bearerToken ||
+      saved.device_id !== this.deviceId ||
       (saved.ngrok_auth_token || "") !== this.ngrokAuthToken
     ) {
       this._saveCredentials();
@@ -471,6 +519,26 @@ export class Config {
 
   public setUiStyle(style: UiStyle): void {
     this.uiStyle = style;
+    this._savePrefs();
+  }
+
+  public setRole(role: DeviceRole): void {
+    this.role = role === "controller" ? "controller" : "node";
+    if (this.role === "controller") {
+      this.tailnetAccessEnabled = false;
+    } else {
+      this.activeDeviceId = "local";
+    }
+    this._savePrefs();
+  }
+
+  public setTailnetAccessEnabled(enabled: boolean): void {
+    this.tailnetAccessEnabled = this.role === "node" ? Boolean(enabled) : false;
+    this._savePrefs();
+  }
+
+  public setActiveDeviceId(deviceId: string): void {
+    this.activeDeviceId = this.role === "controller" ? String(deviceId || "local").trim() || "local" : "local";
     this._savePrefs();
   }
 }

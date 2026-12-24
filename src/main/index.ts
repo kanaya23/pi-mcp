@@ -11,23 +11,29 @@ import {
   shell,
   Tray,
 } from "electron";
+import os from "node:os";
 import path from "node:path";
 import type {
   ActiveTunnelProvider,
   ApprovalRequest,
+  DeviceRole,
   InstructionsConfig,
   MediatorState,
   SecurityMode,
+  ShareSessionState,
   ThemeMode,
   TunnelProvider,
   TunnelState,
   UiStyle,
 } from "../shared/types";
+import { encodePairingPayload, renderQrSvg } from "../shared/pairing";
 import { Config } from "./config";
+import { detectLocalLanIpv4, probeDeviceHealth } from "./devices";
 import { FlightRecorder } from "./flight_recorder";
 import { ApprovalManager } from "./security";
 import { PiMCPServer } from "./server";
 import { SkillRegistry } from "./skills";
+import { TailscaleManager } from "./tailscale";
 import { hasLocalNgrokAuthToken, TunnelManager } from "./tunnel";
 
 const NO_FUNNEL = process.argv.includes("--no-funnel");
@@ -41,6 +47,16 @@ let tunnelState: TunnelState = "stopped";
 let activeTunnelProvider: ActiveTunnelProvider = "";
 let tunnelStatusNote = "";
 let tunnelError = "";
+let tailnetListenError = "";
+let shareSession: ShareSessionState = {
+  active: false,
+  transport: "",
+  url: "",
+  payload: "",
+  qrSvg: "",
+  expiresAt: 0,
+  error: "",
+};
 
 const config = new Config({ port: 3847 });
 const recorder = new FlightRecorder(path.join(config.dataDir, "logs"));
@@ -62,9 +78,12 @@ const mcpServer = new PiMCPServer({
   approvals,
   recorder,
   onActivityChange: () => emitState(),
+  onDevicesChange: () => emitState(),
 });
 
 const tunnel = new TunnelManager(config.dataDir);
+const shareTunnel = new TunnelManager(config.dataDir);
+const tailscaleMgr = new TailscaleManager();
 
 function resolveAppIconPath(): string {
   return app.isPackaged
@@ -128,6 +147,14 @@ function buildState(): MediatorState {
       adminPassword: config.adminPassword,
       bearerToken: config.bearerToken,
     },
+    deviceId: config.deviceId,
+    role: config.role,
+    tailnetAccessEnabled: config.tailnetAccessEnabled,
+    tailnetListenIp: mcpServer.getRemoteBindInfo().mode === "tailscale" ? mcpServer.getRemoteBindInfo().ip : "",
+    tailnetListenError,
+    activeDeviceId: config.activeDeviceId,
+    devices: mcpServer.deviceRegistry.listPeers(),
+    shareSession: { ...shareSession },
   };
 }
 
@@ -360,10 +387,123 @@ function createWindow(): void {
   void mainWindow.loadFile(htmlPath);
 }
 
+async function syncTailnetListener(): Promise<void> {
+  tailnetListenError = "";
+  if (config.role !== "node" || !config.tailnetAccessEnabled) {
+    if (mcpServer.getRemoteBindInfo().mode === "tailscale") {
+      await mcpServer.stopRemoteListener();
+    }
+    return;
+  }
+  try {
+    const tsIp = await tailscaleMgr.getSelfTailscaleIp();
+    if (!tsIp) {
+      throw new Error("Tailscale IPv4 (100.x.y.z) not found. Ensure Tailscale is signed in.");
+    }
+    await mcpServer.startRemoteListener(tsIp, "tailscale", config.port);
+  } catch (err) {
+    tailnetListenError = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function discoverTailnetDevices(): Promise<void> {
+  if (config.role !== "controller") return;
+  try {
+    const snap = await tailscaleMgr.getStatusSnapshot();
+    const probes = new Map<string, Awaited<ReturnType<typeof probeDeviceHealth>>>();
+    await Promise.all(
+      snap.peers
+        .filter((p) => p.online)
+        .map(async (p) => {
+          const info = await probeDeviceHealth(`http://${p.ipv4}:${config.port}`, 1_500);
+          probes.set(p.id, info);
+        }),
+    );
+    mcpServer.deviceRegistry.mergeTailscalePeers(snap.peers, probes, snap.selfLogin, config.port);
+  } catch {
+    // Tailscale not installed/signed in: keep any QR-claimed ephemeral devices visible
+  }
+}
+
+async function stopShareSessionFlow(): Promise<void> {
+  mcpServer.revokeEphemeralShareToken();
+  if (mcpServer.getRemoteBindInfo().mode === "lan") {
+    await mcpServer.stopRemoteListener();
+  }
+  await shareTunnel.stop().catch(() => undefined);
+  shareSession = {
+    active: false,
+    transport: "",
+    url: "",
+    payload: "",
+    qrSvg: "",
+    expiresAt: 0,
+    error: "",
+  };
+}
+
+async function startShareSessionFlow(transport: "lan" | "cloudflare"): Promise<void> {
+  await stopShareSessionFlow();
+  const { token, expiresAt } = mcpServer.issueEphemeralShareToken();
+  try {
+    let url = "";
+    if (transport === "lan") {
+      const lanIp = detectLocalLanIpv4();
+      if (!lanIp) {
+        throw new Error("No local Wi-Fi/Ethernet IPv4 address detected.");
+      }
+      const boundPort = await mcpServer.startRemoteListener(lanIp, "lan", config.port);
+      url = `http://${lanIp}:${boundPort}`;
+    } else {
+      const res = await shareTunnel.start(config.port, "cloudflare");
+      url = res.publicUrl;
+      if (!url) {
+        throw new Error("Cloudflared tunnel did not return a URL.");
+      }
+    }
+    const payload = encodePairingPayload({
+      v: 1,
+      url,
+      token,
+      name: os.hostname(),
+      os: process.platform,
+      transport,
+      deviceId: config.deviceId,
+      expiresAt,
+    });
+    const qrSvg = renderQrSvg(payload, 220);
+    shareSession = {
+      active: true,
+      transport,
+      url,
+      payload,
+      qrSvg,
+      expiresAt,
+      error: "",
+    };
+  } catch (err) {
+    mcpServer.revokeEphemeralShareToken();
+    shareSession = {
+      active: false,
+      transport: "",
+      url: "",
+      payload: "",
+      qrSvg: "",
+      expiresAt: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 async function shutdownAndQuit(): Promise<void> {
   if (cleanupStarted) return;
   cleanupStarted = true;
   isQuitting = true;
+  try {
+    await stopShareSessionFlow();
+  } catch {
+    // ignore cleanup failure
+  }
   try {
     await tunnel.stop();
   } catch {
@@ -599,6 +739,58 @@ function registerIpcHandlers(): void {
     clipboard.writeText(String(text || ""));
   });
 
+  ipcMain.handle("pi:setRole", async (_e, role: DeviceRole) => {
+    config.setRole(role);
+    await syncTailnetListener();
+    if (config.role === "controller") {
+      await stopShareSessionFlow();
+      void discoverTailnetDevices().then(() => emitState());
+    }
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setTailnetAccess", async (_e, enabled: boolean) => {
+    config.setTailnetAccessEnabled(Boolean(enabled));
+    await syncTailnetListener();
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:discoverDevices", async () => {
+    await discoverTailnetDevices();
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:selectDevice", (_e, deviceId: string) => {
+    config.setActiveDeviceId(String(deviceId || "local"));
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:removeDevice", (_e, deviceId: string) => {
+    const id = String(deviceId || "");
+    mcpServer.deviceRegistry.removeDevice(id);
+    if (config.activeDeviceId === id) {
+      config.setActiveDeviceId("local");
+    }
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:startShareSession", async (_e, transport: "lan" | "cloudflare") => {
+    await startShareSessionFlow(transport === "cloudflare" ? "cloudflare" : "lan");
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:stopShareSession", async () => {
+    await stopShareSessionFlow();
+    emitState();
+    return buildState();
+  });
+
   ipcMain.handle("pi:quitApp", () => {
     void shutdownAndQuit();
   });
@@ -628,6 +820,10 @@ if (!gotLock) {
 
     registerIpcHandlers();
     await mcpServer.start();
+    await syncTailnetListener();
+    if (config.role === "controller") {
+      void discoverTailnetDevices().then(() => emitState());
+    }
     createTray();
     createWindow();
 

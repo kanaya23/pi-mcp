@@ -5,6 +5,46 @@ export type TunnelState = "stopped" | "starting" | "live" | "stopping" | "error"
 export type TunnelProvider = "auto" | "ngrok" | "cloudflare" | "ssh" | "tailscale" | "local";
 export type ActiveTunnelProvider = "ngrok" | "cloudflare" | "ssh" | "tailscale" | "local" | "";
 export type SkillSource = "workspace" | "personal" | "plugin" | "global";
+export type DeviceRole = "controller" | "node";
+export type DeviceTransport = "local" | "tailscale" | "lan" | "cloudflare" | "ssh";
+
+export interface DevicePeer {
+  id: string;
+  name: string;
+  dnsName?: string;
+  url: string;
+  ip?: string;
+  os: string;
+  transport: DeviceTransport;
+  online: boolean;
+  piMcpDetected: boolean;
+  piMcpVersion?: string;
+  role?: DeviceRole;
+  trusted?: boolean;
+  ephemeral?: boolean;
+  lastSeen?: number;
+}
+
+export interface PairingPayload {
+  v: 1;
+  url: string;
+  token: string;
+  name: string;
+  os: string;
+  transport: "lan" | "cloudflare" | "ssh" | "tailscale";
+  deviceId?: string;
+  expiresAt?: number;
+}
+
+export interface ShareSessionState {
+  active: boolean;
+  transport: "lan" | "cloudflare" | "ssh" | "";
+  url: string;
+  payload: string;
+  qrSvg: string;
+  expiresAt: number;
+  error: string;
+}
 
 export interface SkillSummary {
   name: string;
@@ -118,6 +158,14 @@ export interface MediatorState {
   pendingApprovals: ApprovalRequest[];
   activities: ActivityEntry[];
   connection: ConnectionInfo;
+  deviceId: string;
+  role: DeviceRole;
+  tailnetAccessEnabled: boolean;
+  tailnetListenIp: string;
+  tailnetListenError: string;
+  activeDeviceId: string;
+  devices: DevicePeer[];
+  shareSession: ShareSessionState;
 }
 
 export interface PiMcpApi {
@@ -164,6 +212,13 @@ export interface PiMcpApi {
   openFile(filePath: string): Promise<void>;
   openLogsFolder(): Promise<void>;
   copyText(text: string): Promise<void>;
+  setRole(role: DeviceRole): Promise<MediatorState>;
+  setTailnetAccess(enabled: boolean): Promise<MediatorState>;
+  discoverDevices(): Promise<MediatorState>;
+  selectDevice(deviceId: string): Promise<MediatorState>;
+  removeDevice(deviceId: string): Promise<MediatorState>;
+  startShareSession(transport: "lan" | "cloudflare"): Promise<MediatorState>;
+  stopShareSession(): Promise<MediatorState>;
   quitApp(): Promise<void>;
   onStateChange(listener: (state: MediatorState) => void): () => void;
 }
