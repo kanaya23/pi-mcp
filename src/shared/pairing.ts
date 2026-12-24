@@ -36,7 +36,7 @@ export function encodePairingPayload(payload: PairingPayload): string {
     os: String(payload.os || "unknown").trim().toLowerCase().slice(0, 24),
     transport: payload.transport,
     ...(payload.deviceId ? { deviceId: String(payload.deviceId).trim().slice(0, 64) } : {}),
-    ...(typeof payload.expiresAt === "number" ? { expiresAt: payload.expiresAt } : {}),
+    ...(typeof payload.expiresAt === "number" && payload.expiresAt > 0 ? { expiresAt: payload.expiresAt } : {}),
   };
   const encoded = new TextEncoder().encode(JSON.stringify(normalized));
   return `${PAIRING_PREFIX}${bytesToBase64Url(encoded)}`;
@@ -82,7 +82,7 @@ export function decodePairingPayload(raw: string): PairingPayload {
   if (!["lan", "cloudflare", "ssh", "tailscale"].includes(transport)) {
     throw new Error(`Unsupported pairing transport: ${transport}`);
   }
-  const expiresAt = typeof obj.expiresAt === "number" ? obj.expiresAt : undefined;
+  const expiresAt = typeof obj.expiresAt === "number" && obj.expiresAt > 0 ? obj.expiresAt : undefined;
   if (expiresAt !== undefined && Date.now() > expiresAt) {
     throw new Error("This pairing code has expired. Generate a fresh QR code on the laptop.");
   }
