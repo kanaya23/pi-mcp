@@ -2,18 +2,18 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { UpdateChannel, UpdateState } from "../shared/types";
+import type { InstallMode, UpdateChannel, UpdateState } from "../shared/types";
 
 const GITHUB_REPO = "kanaya23/pi-mcp";
-const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15`;
+const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
 
-interface GithubAsset {
+export interface GithubAsset {
   name: string;
   browser_download_url: string;
   size: number;
 }
 
-interface GithubRelease {
+export interface GithubRelease {
   tag_name: string;
   name?: string;
   html_url: string;
@@ -41,6 +41,12 @@ export function parseSemver(raw: string): ParsedSemver | null {
   };
 }
 
+export function isPrereleaseTag(raw: string): boolean {
+  const parsed = parseSemver(raw);
+  if (parsed && parsed.pre) return true;
+  return /-experimental|-alpha|-beta|-rc/i.test(raw);
+}
+
 export function compareVersions(a: string, b: string): number {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
@@ -54,45 +60,149 @@ export function compareVersions(a: string, b: string): number {
   return pa.pre.localeCompare(pb.pre, undefined, { numeric: true });
 }
 
-export function selectReleaseAsset(assets: GithubAsset[], platform: NodeJS.Platform, isAppImage: boolean): GithubAsset | null {
+export function detectInstallMode(
+  isPackaged: boolean,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  execPath: string = process.execPath,
+): InstallMode {
   if (platform === "win32") {
-    return assets.find((a) => /^pi-mcp\.exe$/i.test(a.name)) ?? assets.find((a) => /\.exe$/i.test(a.name)) ?? null;
+    if (env.PORTABLE_EXECUTABLE_FILE) return "portable-win";
+    if (isPackaged && /pi-mcp.*\.exe$/i.test(path.basename(execPath))) return "portable-win";
+    return "dev-local";
+  }
+  if (platform === "linux") {
+    if (env.APPIMAGE) return "appimage-linux";
+    if (isPackaged && execPath.startsWith("/opt/")) return "deb-linux";
+    return "dev-local";
+  }
+  return "dev-local";
+}
+
+export function selectReleaseAsset(
+  assets: GithubAsset[],
+  platform: NodeJS.Platform,
+  isAppImage: boolean,
+): GithubAsset | null {
+  if (platform === "win32") {
+    return (
+      assets.find((a) => /^pi-mcp\.exe$/i.test(a.name)) ??
+      assets.find((a) => /\.exe$/i.test(a.name)) ??
+      null
+    );
   }
   if (platform === "linux") {
     if (isAppImage) {
       return assets.find((a) => /\.appimage$/i.test(a.name)) ?? null;
     }
-    return assets.find((a) => /\.deb$/i.test(a.name)) ?? assets.find((a) => /\.appimage$/i.test(a.name)) ?? null;
+    return (
+      assets.find((a) => /\.deb$/i.test(a.name)) ??
+      assets.find((a) => /\.appimage$/i.test(a.name)) ??
+      null
+    );
   }
   return null;
 }
 
-export function makeInitialUpdateState(currentVersion: string): UpdateState {
+export function makeInitialUpdateState(
+  currentVersion: string,
+  channel: UpdateChannel = "experimental",
+  installMode: InstallMode = "dev-local",
+): UpdateState {
   return {
     status: "idle",
+    channel,
     currentVersion: currentVersion.replace(/^v/i, ""),
     latestVersion: "",
     latestTag: "",
     releaseUrl: "",
     assetName: "",
     assetUrl: "",
+    installMode,
+    isChannelSwitch: false,
+    isDowngrade: false,
+    progress: 0,
+    downloadedPath: "",
+    message: "",
     error: "",
     checkedAt: 0,
+  };
+}
+
+export function evaluateReleasesForChannel(
+  currentVersion: string,
+  channel: UpdateChannel,
+  releases: GithubRelease[],
+  platform: NodeJS.Platform = process.platform,
+  isAppImage = Boolean(process.env.APPIMAGE),
+  installMode: InstallMode = "dev-local",
+): UpdateState {
+  const base = makeInitialUpdateState(currentVersion, channel, installMode);
+  const candidates = releases.filter((r) => {
+    if (r.draft) return false;
+    if (channel === "stable") {
+      if (r.prerelease) return false;
+      if (isPrereleaseTag(r.tag_name)) return false;
+    }
+    return Boolean(parseSemver(r.tag_name));
+  });
+
+  if (candidates.length === 0) {
+    return {
+      ...base,
+      status: "up-to-date",
+      message: `No ${channel} releases published yet.`,
+      checkedAt: Date.now(),
+    };
+  }
+
+  candidates.sort((x, y) => compareVersions(y.tag_name, x.tag_name));
+  const latest = candidates[0];
+  const latestVer = latest.tag_name.replace(/^v/i, "");
+  const asset = selectReleaseAsset(latest.assets ?? [], platform, isAppImage);
+  const currentChannel: UpdateChannel = isPrereleaseTag(base.currentVersion)
+    ? "experimental"
+    : "stable";
+  const cmp = compareVersions(latestVer, base.currentVersion);
+  const isChannelSwitch = channel !== currentChannel && latestVer !== base.currentVersion;
+  const isDowngrade = cmp < 0;
+  const hasUpdate = cmp > 0 || isChannelSwitch;
+
+  const channelLabel = channel === "stable" ? "Stable" : "Experimental";
+  const message = hasUpdate
+    ? isChannelSwitch
+      ? `Switch to ${channelLabel} v${latestVer}`
+      : `Update available: v${latestVer}`
+    : `Up to date on ${channelLabel} (v${base.currentVersion})`;
+
+  return {
+    ...base,
+    status: hasUpdate ? "available" : "up-to-date",
+    latestVersion: latestVer,
+    latestTag: latest.tag_name,
+    releaseUrl: latest.html_url,
+    assetName: asset?.name ?? "",
+    assetUrl: asset?.browser_download_url ?? "",
+    isChannelSwitch,
+    isDowngrade,
+    message,
+    checkedAt: Date.now(),
   };
 }
 
 export async function checkUpstreamUpdate(
   currentVersion: string,
   channel: UpdateChannel,
+  installMode: InstallMode = "dev-local",
 ): Promise<UpdateState> {
-  const base = makeInitialUpdateState(currentVersion);
+  const base = makeInitialUpdateState(currentVersion, channel, installMode);
   try {
     const res = await fetch(RELEASES_API, {
       headers: {
         Accept: "application/vnd.github+json",
         "User-Agent": `Pi-MCP-Mediator/${base.currentVersion}`,
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(12_000),
     });
     if (!res.ok) {
       return {
@@ -103,38 +213,14 @@ export async function checkUpstreamUpdate(
       };
     }
     const releases = (await res.json()) as GithubRelease[];
-    const candidates = releases.filter((r) => {
-      if (r.draft) return false;
-      if (channel === "stable") {
-        if (r.prerelease) return false;
-        if (/-experimental|-alpha|-beta|-rc/i.test(r.tag_name)) return false;
-      }
-      return Boolean(parseSemver(r.tag_name));
-    });
-
-    if (candidates.length === 0) {
-      return { ...base, status: "up-to-date", checkedAt: Date.now() };
-    }
-
-    candidates.sort((x, y) => compareVersions(y.tag_name, x.tag_name));
-    const latest = candidates[0];
-    const latestVer = latest.tag_name.replace(/^v/i, "");
-    const asset = selectReleaseAsset(
-      latest.assets ?? [],
+    return evaluateReleasesForChannel(
+      currentVersion,
+      channel,
+      releases,
       process.platform,
       Boolean(process.env.APPIMAGE),
+      installMode,
     );
-    const hasUpdate = compareVersions(latestVer, base.currentVersion) > 0;
-    return {
-      ...base,
-      status: hasUpdate ? "available" : "up-to-date",
-      latestVersion: latestVer,
-      latestTag: latest.tag_name,
-      releaseUrl: latest.html_url,
-      assetName: asset?.name ?? "",
-      assetUrl: asset?.browser_download_url ?? "",
-      checkedAt: Date.now(),
-    };
   } catch (err) {
     return {
       ...base,
@@ -148,41 +234,110 @@ export async function checkUpstreamUpdate(
 export async function downloadAndApplyUpdate(
   state: UpdateState,
   onQuit: () => Promise<void>,
-): Promise<{ started: boolean; message: string }> {
+  onProgress?: (pct: number) => void,
+): Promise<{ started: boolean; downloadedPath: string; message: string }> {
   if (!state.assetUrl || !state.assetName) {
     throw new Error("No compatible release binary found for this platform.");
   }
 
   const res = await fetch(state.assetUrl, {
     headers: { "User-Agent": `Pi-MCP-Mediator/${state.currentVersion}` },
-    signal: AbortSignal.timeout(180_000),
+    signal: AbortSignal.timeout(240_000),
   });
   if (!res.ok) {
     throw new Error(`Failed to download ${state.assetName} (HTTP ${res.status}).`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
+
   const tmpDir = path.join(os.tmpdir(), "pi-mcp-update");
   fs.mkdirSync(tmpDir, { recursive: true });
   const downloadedPath = path.join(tmpDir, state.assetName);
-  fs.writeFileSync(downloadedPath, buf);
+  const partPath = `${downloadedPath}.part`;
+
+  const totalBytes = Number(res.headers.get("content-length") || "0");
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const outStream = fs.createWriteStream(partPath);
+    let received = 0;
+    let lastPct = -1;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          outStream.write(Buffer.from(value));
+          received += value.byteLength;
+          if (totalBytes > 0 && onProgress) {
+            const pct = Math.min(99, Math.round((received / totalBytes) * 100));
+            if (pct >= lastPct + 4 || pct === 99) {
+              lastPct = pct;
+              onProgress(pct);
+            }
+          }
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        outStream.on("error", reject);
+        outStream.end(() => resolve());
+      });
+    } catch (err) {
+      outStream.destroy();
+      try {
+        fs.unlinkSync(partPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  } else {
+    const buf = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(partPath, buf);
+  }
+  fs.renameSync(partPath, downloadedPath);
+  onProgress?.(100);
 
   if (process.platform === "win32") {
-    const targetExe = process.env.PORTABLE_EXECUTABLE_FILE || "";
+    const targetExe =
+      process.env.PORTABLE_EXECUTABLE_FILE ||
+      (state.installMode === "portable-win" && /pi-mcp.*\.exe$/i.test(path.basename(process.execPath))
+        ? process.execPath
+        : "");
     if (!targetExe) {
       return {
         started: false,
-        message: `Downloaded to ${downloadedPath}. Run it manually (dev build detected).`,
+        downloadedPath,
+        message: `Downloaded v${state.latestVersion} locally (dev build). Open folder to launch it.`,
       };
     }
     const scriptPath = path.join(tmpDir, "apply-update.ps1");
+    const logPath = path.join(tmpDir, "update.log");
     const esc = (s: string) => s.replace(/'/g, "''");
     const ps = [
-      `Start-Sleep -Milliseconds 1200`,
-      `try {`,
-      `  Move-Item -LiteralPath '${esc(downloadedPath)}' -Destination '${esc(targetExe)}' -Force`,
-      `  Start-Process -FilePath '${esc(targetExe)}'`,
-      `} catch {`,
-      `  Start-Process -FilePath '${esc(downloadedPath)}'`,
+      `$ErrorActionPreference = 'Stop'`,
+      `$pidToWait = ${process.pid}`,
+      `$src = '${esc(downloadedPath)}'`,
+      `$dst = '${esc(targetExe)}'`,
+      `$log = '${esc(logPath)}'`,
+      `for ($i = 0; $i -lt 80; $i++) {`,
+      `  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }`,
+      `  Start-Sleep -Milliseconds 250`,
+      `}`,
+      `Start-Sleep -Milliseconds 600`,
+      `$swapped = $false`,
+      `for ($attempt = 1; $attempt -le 30; $attempt++) {`,
+      `  try {`,
+      `    Copy-Item -LiteralPath $src -Destination $dst -Force`,
+      `    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue`,
+      `    $swapped = $true`,
+      `    break`,
+      `  } catch {`,
+      `    Add-Content -LiteralPath $log -Value "Attempt $attempt failed: $($_.Exception.Message)" -ErrorAction SilentlyContinue`,
+      `    Start-Sleep -Milliseconds 350`,
+      `  }`,
+      `}`,
+      `if ($swapped) {`,
+      `  Start-Process -FilePath $dst`,
+      `} else {`,
+      `  Start-Process -FilePath $src`,
       `}`,
     ].join("\r\n");
     fs.writeFileSync(scriptPath, `\ufeff${ps}`, "utf-8");
@@ -193,7 +348,7 @@ export async function downloadAndApplyUpdate(
     );
     child.unref();
     setTimeout(() => void onQuit(), 200);
-    return { started: true, message: "Swapping Pi-MCP.exe and relaunching..." };
+    return { started: true, downloadedPath, message: "Swapping Pi-MCP.exe and relaunching..." };
   }
 
   if (process.platform === "linux") {
@@ -209,25 +364,27 @@ export async function downloadAndApplyUpdate(
       });
       child.unref();
       setTimeout(() => void onQuit(), 200);
-      return { started: true, message: "Replaced AppImage and relaunching..." };
+      return { started: true, downloadedPath, message: "Replaced AppImage and relaunching..." };
     }
-    if (/\.deb$/i.test(state.assetName)) {
+    if (/\.deb$/i.test(state.assetName) && state.installMode === "deb-linux") {
+      const safeDeb = downloadedPath.replace(/"/g, '\\"');
       const child = spawn(
         "/bin/bash",
         [
           "-c",
-          `sleep 0.5; pkexec dpkg -i "${downloadedPath}" && nohup /opt/Pi-MCP/pi-mcp-mediator --no-sandbox >/dev/null 2>&1 &`,
+          `sleep 0.6; pkexec dpkg -i "${safeDeb}" && setsid /opt/Pi-MCP/pi-mcp-mediator --no-sandbox >/dev/null 2>&1 < /dev/null &`,
         ],
-        { detached: true, stdio: "ignore" },
+        { detached: true, stdio: "ignore", env: process.env },
       );
       child.unref();
       setTimeout(() => void onQuit(), 250);
-      return { started: true, message: "Installing .deb via pkexec and relaunching..." };
+      return { started: true, downloadedPath, message: "Installing .deb via pkexec and relaunching..." };
     }
   }
 
   return {
     started: false,
-    message: `Downloaded update to ${downloadedPath}.`,
+    downloadedPath,
+    message: `Downloaded ${state.assetName} locally. Open folder to install.`,
   };
 }

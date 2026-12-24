@@ -75,6 +75,12 @@ const api: PiMcpApi = {
     ipcRenderer.invoke("pi:selectDevice", deviceId) as Promise<MediatorState>,
   removeDevice: (deviceId: string) =>
     ipcRenderer.invoke("pi:removeDevice", deviceId) as Promise<MediatorState>,
+  claimPairingCode: (code: string) =>
+    ipcRenderer.invoke("pi:claimPairingCode", code) as Promise<{
+      ok: boolean;
+      state: MediatorState;
+      message: string;
+    }>,
   startShareSession: (transport: "lan" | "cloudflare") =>
     ipcRenderer.invoke("pi:startShareSession", transport) as Promise<MediatorState>,
   stopShareSession: () => ipcRenderer.invoke("pi:stopShareSession") as Promise<MediatorState>,

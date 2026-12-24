@@ -82,11 +82,21 @@ jobs:
           TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
           GH_REPO: ${{ github.repository }}
         run: |
+          PRERELEASE_FLAG=""
+          case "$TAG_NAME" in
+            *-experimental*|*-alpha*|*-beta*|*-rc*)
+              PRERELEASE_FLAG="--prerelease"
+              ;;
+          esac
           if gh release view "$TAG_NAME" -R "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --clobber -R "$GH_REPO"
+            if [ -n "$PRERELEASE_FLAG" ]; then
+              gh release edit "$TAG_NAME" --prerelease -R "$GH_REPO"
+            fi
           else
             gh release create "$TAG_NAME" release-assets/* \
               -R "$GH_REPO" \
+              $PRERELEASE_FLAG \
               --title "Pi-MCP Mediator $TAG_NAME (Windows + Linux Portable)" \
               --generate-notes
           fi

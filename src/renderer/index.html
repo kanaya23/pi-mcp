@@ -132,7 +132,8 @@
           <button id="new-session-btn" class="text-btn" type="button" hidden>New Session</button>
           <input id="skill-search-input" class="search-input" type="search" placeholder="Filter skills (/web-xray, ce...)" aria-label="Filter skills" hidden />
           <button id="preview-establish-btn" class="tonal-btn" type="button" hidden>Preview payload</button>
-          <button id="copy-pair-url-btn" class="text-btn" type="button" hidden>Copy /pair link</button>
+          <button id="pair-code-toggle-btn" class="tonal-btn" type="button" hidden>Pair code</button>
+          <button id="copy-pair-url-btn" class="tonal-btn" type="button" hidden>Copy /pair link</button>
           <button id="discover-devices-btn" class="tonal-btn" type="button" hidden>Refresh</button>
         </div>
       </div>
@@ -179,6 +180,18 @@
       </section>
 
       <section id="panel-devices" class="tab-panel" role="tabpanel" aria-labelledby="tab-devices" hidden>
+        <div id="pair-inline-bar" class="pair-inline-bar" hidden>
+          <input
+            id="pair-code-input"
+            class="pair-inline-input"
+            type="text"
+            autocomplete="off"
+            placeholder="Paste pi-mcp://pair#v1... code from Node Share tab"
+            aria-label="Paste pairing code"
+          />
+          <button id="pair-code-submit-btn" class="tonal-btn" type="button">Add Device</button>
+          <span id="pair-code-status" class="pair-inline-status" hidden></span>
+        </div>
         <div id="devices-list" class="list-stack"></div>
       </section>
 
@@ -378,9 +391,9 @@
         </div>
         <div class="inline-row">
           <span id="update-status-text" class="dialog-sub"></span>
-          <div style="display:flex;gap:8px;">
-            <button id="update-check-btn" class="text-btn" type="button">Check for updates</button>
-            <button id="update-apply-btn" class="tonal-btn" type="button" hidden>Update now</button>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="update-check-btn" class="tonal-btn" type="button">Check for updates</button>
+            <button id="update-apply-btn" class="primary-cta compact-cta" type="button" hidden>Update now</button>
           </div>
         </div>
       </div>

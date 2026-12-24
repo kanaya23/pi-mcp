@@ -37,7 +37,12 @@ import { PiMCPServer } from "./server";
 import { SkillRegistry } from "./skills";
 import { TailscaleManager } from "./tailscale";
 import { hasLocalNgrokAuthToken, TunnelManager } from "./tunnel";
-import { checkUpstreamUpdate, downloadAndApplyUpdate, makeInitialUpdateState } from "./updater";
+import {
+  checkUpstreamUpdate,
+  detectInstallMode,
+  downloadAndApplyUpdate,
+  makeInitialUpdateState,
+} from "./updater";
 
 const NO_FUNNEL = process.argv.includes("--no-funnel");
 
@@ -51,7 +56,8 @@ let activeTunnelProvider: ActiveTunnelProvider = "";
 let tunnelStatusNote = "";
 let tunnelError = "";
 let tailnetListenError = "";
-let updateState: UpdateState = makeInitialUpdateState(app.getVersion());
+const installMode = detectInstallMode(app.isPackaged);
+let updateState: UpdateState = makeInitialUpdateState(app.getVersion(), "experimental", installMode);
 let shareSession: ShareSessionState = {
   active: false,
   transport: "",
@@ -154,7 +160,7 @@ function buildState(): MediatorState {
     deviceId: config.deviceId,
     role: config.role,
     tailnetAccessEnabled: config.tailnetAccessEnabled,
-    tailnetListenIp: mcpServer.getRemoteBindInfo().mode === "tailscale" ? mcpServer.getRemoteBindInfo().ip : "",
+    tailnetListenIp: mcpServer.getRemoteBindInfo("tailscale").ip,
     tailnetListenError,
     activeDeviceId: config.activeDeviceId,
     devices: mcpServer.deviceRegistry.listPeers(),
@@ -398,8 +404,8 @@ function createWindow(): void {
 async function syncTailnetListener(): Promise<void> {
   tailnetListenError = "";
   if (config.role !== "node" || !config.tailnetAccessEnabled) {
-    if (mcpServer.getRemoteBindInfo().mode === "tailscale") {
-      await mcpServer.stopRemoteListener();
+    if (mcpServer.getRemoteBindInfo("tailscale").ip) {
+      await mcpServer.stopRemoteListener("tailscale");
     }
     return;
   }
@@ -463,8 +469,8 @@ async function discoverTailnetDevices(): Promise<void> {
 
 async function stopShareSessionFlow(): Promise<void> {
   mcpServer.revokeEphemeralShareToken();
-  if (mcpServer.getRemoteBindInfo().mode === "lan") {
-    await mcpServer.stopRemoteListener();
+  if (mcpServer.getRemoteBindInfo("lan").ip) {
+    await mcpServer.stopRemoteListener("lan");
   }
   await shareTunnel.stop().catch(() => undefined);
   shareSession = {
@@ -821,6 +827,26 @@ function registerIpcHandlers(): void {
     return buildState();
   });
 
+  ipcMain.handle("pi:claimPairingCode", async (_e, code: string) => {
+    try {
+      const { device, reachable } = await mcpServer.claimPairingCode(String(code || "").trim());
+      emitState();
+      return {
+        ok: true,
+        state: buildState(),
+        message: reachable
+          ? `Paired ${device.name} (${device.transport}).`
+          : `Saved ${device.name}, but it could not be reached right now.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        state: buildState(),
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
   ipcMain.handle("pi:startShareSession", async (_e, transport: "lan" | "cloudflare") => {
     await startShareSessionFlow(transport === "cloudflare" ? "cloudflare" : "lan");
     emitState();
@@ -846,33 +872,55 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("pi:setUpdateChannel", async (_e, channel: UpdateChannel) => {
     config.setUpdateChannel(channel);
-    updateState = { ...updateState, status: "checking", error: "" };
+    updateState = { ...updateState, channel: config.updateChannel, status: "checking", error: "", message: "" };
     emitState();
-    updateState = await checkUpstreamUpdate(app.getVersion(), config.updateChannel);
+    updateState = await checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode);
     emitState();
     return buildState();
   });
 
   ipcMain.handle("pi:checkForUpdates", async () => {
-    updateState = { ...updateState, status: "checking", error: "" };
+    updateState = { ...updateState, channel: config.updateChannel, status: "checking", error: "", message: "" };
     emitState();
-    updateState = await checkUpstreamUpdate(app.getVersion(), config.updateChannel);
+    updateState = await checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode);
     emitState();
     return buildState();
   });
 
   ipcMain.handle("pi:applyUpdate", async () => {
+    if (updateState.status === "downloaded" && updateState.downloadedPath) {
+      shell.showItemInFolder(updateState.downloadedPath);
+      return buildState();
+    }
     if (updateState.status !== "available" || !updateState.assetUrl) {
       return buildState();
     }
-    updateState = { ...updateState, status: "downloading", error: "" };
+    updateState = { ...updateState, status: "downloading", progress: 0, error: "", message: "" };
     emitState();
     try {
-      await downloadAndApplyUpdate(updateState, () => shutdownAndQuit());
+      const res = await downloadAndApplyUpdate(
+        updateState,
+        () => shutdownAndQuit(),
+        (pct) => {
+          updateState = { ...updateState, status: "downloading", progress: pct };
+          emitState();
+        },
+      );
+      if (!res.started) {
+        updateState = {
+          ...updateState,
+          status: "downloaded",
+          progress: 100,
+          downloadedPath: res.downloadedPath,
+          message: res.message,
+        };
+        emitState();
+      }
     } catch (err) {
       updateState = {
         ...updateState,
         status: "error",
+        progress: 0,
         error: err instanceof Error ? err.message : String(err),
       };
       emitState();
@@ -916,7 +964,7 @@ if (!gotLock) {
     } else if (config.persistLanShare) {
       void syncPersistentLanListener().then(() => emitState());
     }
-    void checkUpstreamUpdate(app.getVersion(), config.updateChannel).then((res) => {
+    void checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode).then((res) => {
       updateState = res;
       emitState();
     });

@@ -4,7 +4,7 @@ import readline from "node:readline";
 import type { DeviceRole, SecurityMode, TunnelProvider } from "../shared/types";
 import { encodePairingPayload } from "../shared/pairing";
 import { Config } from "./config";
-import { detectLocalLanIpv4 } from "./devices";
+import { detectLocalLanIpv4, getPackageVersion } from "./devices";
 import { FlightRecorder } from "./flight_recorder";
 import { ApprovalManager } from "./security";
 import { PiMCPServer } from "./server";
@@ -75,7 +75,7 @@ function parseArgs(argv: string[]): {
 }
 
 function printHelp(): void {
-  console.log(`Pi-MCP Headless CLI (v2.4.0)
+  console.log(`Pi-MCP Headless CLI (v${getPackageVersion()})
 
 Usage: node out/main/cli.js [options]
 

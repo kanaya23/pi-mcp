@@ -9,7 +9,15 @@ import path from "node:path";
 import test from "node:test";
 import zlib from "node:zlib";
 import { Config } from "../src/main/config";
+import { DeviceRegistry, getPackageVersion } from "../src/main/devices";
 import { FlightRecorder } from "../src/main/flight_recorder";
+import {
+  compareVersions,
+  detectInstallMode,
+  evaluateReleasesForChannel,
+  isPrereleaseTag,
+  selectReleaseAsset,
+} from "../src/main/updater";
 import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src/main/security";
 import { PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
@@ -1879,4 +1887,157 @@ test("controller/node role, whois gate, ephemeral token, /pair claim, and RPC pr
     await nodeServer.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("dynamic package version in /health, simultaneous tailscale+lan listeners, and offline claimed status", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-dual-"));
+  const wsDir = path.join(tmpRoot, "ws");
+  fs.mkdirSync(wsDir, { recursive: true });
+  const nodeCfg = new Config(
+    {
+      port: 0,
+      rootDir: wsDir,
+      dataDir: path.join(tmpRoot, "data"),
+      role: "node",
+      securityMode: "turbo",
+    },
+    false,
+  );
+  const srv = new PiMCPServer({
+    config: nodeCfg,
+    skills: new SkillRegistry({ workspaceRoot: wsDir, includeGlobalAgentsSkills: false }),
+    approvals: new ApprovalManager(),
+    whoisFn: async () => ({
+      nodeId: "n1",
+      nodeName: "pc.ts.net",
+      hostName: "pc",
+      loginName: "me@example.com",
+      displayName: "Me",
+    }),
+    selfLoginFn: async () => "me@example.com",
+  });
+
+  try {
+    const port = await srv.start();
+    const healthRes = await httpReq(port, "GET", "/health");
+    assert.equal(healthRes.status, 200);
+    const healthJson = JSON.parse(healthRes.body.toString("utf-8")) as { version?: string };
+    assert.equal(healthJson.version, getPackageVersion());
+
+    // Simultaneous Tailscale + LAN listeners coexist independently
+    const tsPort = await srv.startRemoteListener("127.0.0.1", "tailscale", 0);
+    const lanPort = await srv.startRemoteListener("127.0.0.1", "lan", 0);
+    assert.ok(tsPort > 0 && lanPort > 0 && tsPort !== lanPort);
+    assert.equal(srv.getRemoteBindInfo("tailscale").ip, "127.0.0.1");
+    assert.equal(srv.getRemoteBindInfo("lan").ip, "127.0.0.1");
+
+    // Stopping LAN listener keeps Tailscale listener alive
+    await srv.stopRemoteListener("lan");
+    assert.equal(srv.getRemoteBindInfo("lan").ip, "");
+    assert.equal(srv.getRemoteBindInfo("tailscale").ip, "127.0.0.1");
+    const tsHealth = await httpReq(tsPort, "GET", "/health");
+    assert.equal(tsHealth.status, 200);
+
+    // Offline claimed device accurately reports online=false
+    const reg = new DeviceRegistry();
+    const peer = reg.upsertClaimedDevice(
+      {
+        v: 1,
+        url: "http://192.168.1.99:3847",
+        token: "secret",
+        name: "Offline-VM",
+        os: "linux",
+        transport: "lan",
+        deviceId: "dev-offline",
+        expiresAt: 0,
+      },
+      { ok: false },
+    );
+    assert.equal(peer.online, false);
+    assert.equal(peer.piMcpDetected, false);
+    assert.equal(peer.ephemeral, false);
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("updater handles semver, cross-channel switching (experimental <-> stable), asset selection, and install modes", () => {
+  assert.ok(compareVersions("2.6.2-experimental", "2.6.1-experimental") > 0);
+  assert.ok(compareVersions("2.6.2", "2.6.2-experimental") > 0);
+  assert.equal(isPrereleaseTag("v2.6.2-experimental"), true);
+  assert.equal(isPrereleaseTag("v2.4.0"), false);
+
+  const releases = [
+    {
+      tag_name: "v2.6.2-experimental",
+      html_url: "https://github.com/kanaya23/pi-mcp/releases/tag/v2.6.2-experimental",
+      prerelease: true,
+      assets: [
+        { name: "Pi-MCP.exe", browser_download_url: "https://example.com/Pi-MCP.exe", size: 100 },
+        { name: "Pi-MCP-Linux-amd64.deb", browser_download_url: "https://example.com/app.deb", size: 100 },
+        { name: "Pi-MCP-Linux-x86_64.AppImage", browser_download_url: "https://example.com/app.AppImage", size: 100 },
+      ],
+    },
+    {
+      tag_name: "v2.4.0",
+      html_url: "https://github.com/kanaya23/pi-mcp/releases/tag/v2.4.0",
+      prerelease: false,
+      assets: [
+        { name: "Pi-MCP.exe", browser_download_url: "https://example.com/v2.4.0/Pi-MCP.exe", size: 100 },
+      ],
+    },
+  ];
+
+  // Switching from Experimental v2.6.2-experimental -> Stable must offer v2.4.0 as channel switch
+  const switchToStable = evaluateReleasesForChannel(
+    "2.6.2-experimental",
+    "stable",
+    releases,
+    "win32",
+    false,
+    "portable-win",
+  );
+  assert.equal(switchToStable.status, "available");
+  assert.equal(switchToStable.isChannelSwitch, true);
+  assert.equal(switchToStable.isDowngrade, true);
+  assert.equal(switchToStable.latestVersion, "2.4.0");
+
+  // Switching from Stable v2.4.0 -> Experimental must offer v2.6.2-experimental
+  const switchToExp = evaluateReleasesForChannel(
+    "2.4.0",
+    "experimental",
+    releases,
+    "win32",
+    false,
+    "portable-win",
+  );
+  assert.equal(switchToExp.status, "available");
+  assert.equal(switchToExp.isChannelSwitch, true);
+  assert.equal(switchToExp.isDowngrade, false);
+  assert.equal(switchToExp.latestVersion, "2.6.2-experimental");
+
+  // Same channel already latest -> up-to-date
+  const sameLatest = evaluateReleasesForChannel(
+    "2.6.2-experimental",
+    "experimental",
+    releases,
+    "win32",
+    false,
+    "portable-win",
+  );
+  assert.equal(sameLatest.status, "up-to-date");
+  assert.equal(sameLatest.isChannelSwitch, false);
+
+  // Asset selection & install mode detection
+  assert.equal(selectReleaseAsset(releases[0].assets, "win32", false)?.name, "Pi-MCP.exe");
+  assert.equal(selectReleaseAsset(releases[0].assets, "linux", true)?.name, "Pi-MCP-Linux-x86_64.AppImage");
+  assert.equal(selectReleaseAsset(releases[0].assets, "linux", false)?.name, "Pi-MCP-Linux-amd64.deb");
+  assert.equal(detectInstallMode(false, "win32", {}, "C:\\node_modules\\electron\\electron.exe"), "dev-local");
+  assert.equal(
+    detectInstallMode(true, "win32", { PORTABLE_EXECUTABLE_FILE: "C:\\Pi-MCP.exe" }, "C:\\temp\\app.exe"),
+    "portable-win",
+  );
+  assert.equal(detectInstallMode(true, "linux", { APPIMAGE: "/home/u/Pi-MCP.AppImage" }, "/tmp/mount/app"), "appimage-linux");
+  assert.equal(detectInstallMode(true, "linux", {}, "/opt/Pi-MCP/pi-mcp-mediator"), "deb-linux");
 });

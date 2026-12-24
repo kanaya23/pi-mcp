@@ -8,16 +8,31 @@ export type SkillSource = "workspace" | "personal" | "plugin" | "global";
 export type DeviceRole = "controller" | "node";
 export type DeviceTransport = "local" | "tailscale" | "lan" | "cloudflare" | "ssh";
 export type UpdateChannel = "stable" | "experimental";
-export type UpdateStatus = "idle" | "checking" | "available" | "up-to-date" | "downloading" | "error";
+export type UpdateStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "up-to-date"
+  | "downloading"
+  | "downloaded"
+  | "error";
+export type InstallMode = "portable-win" | "appimage-linux" | "deb-linux" | "dev-local";
 
 export interface UpdateState {
   status: UpdateStatus;
+  channel: UpdateChannel;
   currentVersion: string;
   latestVersion: string;
   latestTag: string;
   releaseUrl: string;
   assetName: string;
   assetUrl: string;
+  installMode: InstallMode;
+  isChannelSwitch: boolean;
+  isDowngrade: boolean;
+  progress: number;
+  downloadedPath: string;
+  message: string;
   error: string;
   checkedAt: number;
 }
@@ -237,6 +252,7 @@ export interface PiMcpApi {
   discoverDevices(): Promise<MediatorState>;
   selectDevice(deviceId: string): Promise<MediatorState>;
   removeDevice(deviceId: string): Promise<MediatorState>;
+  claimPairingCode(code: string): Promise<{ ok: boolean; state: MediatorState; message: string }>;
   startShareSession(transport: "lan" | "cloudflare"): Promise<MediatorState>;
   stopShareSession(): Promise<MediatorState>;
   setPersistLanShare(enabled: boolean): Promise<MediatorState>;

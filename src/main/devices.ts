@@ -1,8 +1,35 @@
+import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
+import path from "node:path";
 import type { DevicePeer, DeviceRole, PairingPayload } from "../shared/types";
 import type { TailscalePeerInfo } from "./tailscale";
+
+let cachedPkgVersion: string | null = null;
+
+export function getPackageVersion(): string {
+  if (cachedPkgVersion) return cachedPkgVersion;
+  const candidates = [
+    path.resolve(__dirname, "..", "..", "package.json"),
+    path.resolve(__dirname, "..", "..", "..", "package.json"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, "utf-8")) as { version?: string };
+        if (typeof parsed.version === "string" && parsed.version.trim()) {
+          cachedPkgVersion = parsed.version.trim();
+          return cachedPkgVersion;
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+  cachedPkgVersion = "2.6.2-experimental";
+  return cachedPkgVersion;
+}
 
 export interface HealthProbeInfo {
   ok: boolean;
@@ -16,21 +43,27 @@ export interface HealthProbeInfo {
 export function detectLocalLanIpv4(): string {
   const ifaces = os.networkInterfaces();
   const candidates: string[] = [];
+  const fallbackCandidates: string[] = [];
   for (const [name, list] of Object.entries(ifaces)) {
     if (!list) continue;
-    if (/tailscale|tun|tap|docker|veth|br-|wsl|hyper-v|virtualbox|vmware/i.test(name)) continue;
+    const isVirtual = /tailscale|tun|tap|docker|veth|br-|wsl|hyper-v|virtualbox|vmware/i.test(name);
     for (const addr of list) {
       if (addr.internal || addr.family !== "IPv4") continue;
       if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr.address)) continue;
       if (/^169\.254\./.test(addr.address)) continue;
-      candidates.push(addr.address);
+      if (isVirtual) {
+        fallbackCandidates.push(addr.address);
+      } else {
+        candidates.push(addr.address);
+      }
     }
   }
+  const pool = candidates.length > 0 ? candidates : fallbackCandidates;
   const preferred =
-    candidates.find((ip) => ip.startsWith("192.168.")) ||
-    candidates.find((ip) => ip.startsWith("10.")) ||
-    candidates.find((ip) => /^172\.(1[6-9]|2\d|3[01])\./.test(ip)) ||
-    candidates[0] ||
+    pool.find((ip) => ip.startsWith("192.168.")) ||
+    pool.find((ip) => ip.startsWith("10.")) ||
+    pool.find((ip) => /^172\.(1[6-9]|2\d|3[01])\./.test(ip)) ||
+    pool[0] ||
     "";
   return preferred;
 }
@@ -51,7 +84,7 @@ export function probeDeviceHealth(baseUrl: string, timeoutMs = 1_500): Promise<H
         timeout: timeoutMs,
         headers: {
           Accept: "application/json",
-          "User-Agent": "Pi-MCP-Controller/2.4.0",
+          "User-Agent": `Pi-MCP-Controller/${getPackageVersion()}`,
         },
       },
       (res) => {
@@ -202,19 +235,21 @@ export class DeviceRegistry {
       payload.deviceId ||
       health?.deviceId ||
       `qr-${Buffer.from(payload.url).toString("base64url").slice(0, 16)}`;
+    const existing = this.devices.get(id);
+    const isReachable = health ? health.ok : true;
     const peer: DevicePeer = {
       id,
-      name: payload.name || health?.hostname || payload.url,
+      name: payload.name || health?.hostname || existing?.peer.name || payload.url,
       url: payload.url.replace(/\/+$/, ""),
-      os: health?.os || payload.os || "unknown",
+      os: health?.os || payload.os || existing?.peer.os || "unknown",
       transport: payload.transport,
-      online: true,
-      piMcpDetected: health ? health.ok : true,
-      piMcpVersion: health?.version,
-      role: health?.role ?? "node",
+      online: isReachable,
+      piMcpDetected: isReachable,
+      piMcpVersion: health?.version ?? (isReachable ? existing?.peer.piMcpVersion : undefined),
+      role: health?.role ?? existing?.peer.role ?? "node",
       trusted: true,
-      ephemeral: payload.transport !== "tailscale" && Boolean(payload.expiresAt),
-      lastSeen: Date.now(),
+      ephemeral: payload.transport !== "tailscale" && Boolean(payload.expiresAt && payload.expiresAt > 0),
+      lastSeen: isReachable ? Date.now() : existing?.peer.lastSeen,
     };
     this.devices.set(id, { peer, bearerToken: payload.token });
     return { ...peer };
@@ -286,8 +321,9 @@ export class DeviceRegistry {
   }
 }
 
-export function renderPairPageHtml(unlocked: boolean, controllerName: string): string {
+export function renderPairPageHtml(unlocked: boolean, controllerName: string, errorMessage = ""): string {
   const safeName = controllerName.replace(/[<>&"]/g, "");
+  const safeErr = errorMessage.replace(/[<>&"]/g, "");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -430,7 +466,7 @@ export function renderPairPageHtml(unlocked: boolean, controllerName: string): s
         <input name="password" type="password" autocomplete="current-password" placeholder="Controller admin passphrase" required />
         <button type="submit">Unlock Scanner</button>
       </form>
-      <div class="status info">Passphrase is stored in an HttpOnly cookie on this phone so you only unlock once.</div>
+      ${safeErr ? `<div class="status err">${safeErr}</div>` : `<div class="status info">Passphrase is stored in an HttpOnly cookie on this phone so you only unlock once.</div>`}
       `
     }
   </main>

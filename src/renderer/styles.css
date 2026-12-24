@@ -571,6 +571,56 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   cursor: pointer;
 }
 
+.device-select option {
+  background: var(--md-surface-low);
+  color: var(--md-on-surface);
+}
+
+.compact-cta {
+  height: 30px;
+  padding: 0 14px;
+  font-size: 12px;
+}
+
+.pair-inline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+}
+
+.pair-inline-input {
+  flex: 1;
+  min-width: 200px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-surface-low);
+  color: var(--md-on-surface);
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+}
+
+.pair-inline-status {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--md-on-surface-variant);
+}
+
+.pair-inline-status.is-ok {
+  color: var(--md-on-ok-container, #16a34a);
+}
+
+.pair-inline-status.is-err {
+  color: var(--md-on-error-container, #dc2626);
+}
+
 .act-device {
   font-size: 11px;
   font-weight: 600;
@@ -1326,7 +1376,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   color: var(--md-on-primary-container);
 }
 
-.role-pill {
+.role-pill,
+.update-channel-pill {
   border: none;
   background: transparent;
   padding: 6px 14px;
@@ -1334,9 +1385,11 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   font-weight: 600;
   cursor: pointer;
   color: var(--md-on-surface-variant);
+  transition: background 150ms cubic-bezier(0.2, 0, 0, 1), color 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-.role-pill.active {
+.role-pill.active,
+.update-channel-pill.active {
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
 }
@@ -1349,6 +1402,16 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   border-radius: 12px;
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
+}
+
+.active-device-banner .tonal-btn {
+  background: var(--md-surface-low);
+  color: var(--md-on-surface);
+  border: 1px solid var(--md-outline-variant);
+}
+
+.active-device-banner .tonal-btn:hover {
+  background: var(--md-surface);
 }
 
 .active-device-text {
@@ -1574,7 +1637,17 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="swiss-cli"] .count-tag,
 :root[data-ui-style="swiss-cli"] .instr-block,
 :root[data-ui-style="swiss-cli"] .directive-row,
-:root[data-ui-style="swiss-cli"] .skill-code-view {
+:root[data-ui-style="swiss-cli"] .skill-code-view,
+:root[data-ui-style="swiss-cli"] .active-device-banner,
+:root[data-ui-style="swiss-cli"] .device-select,
+:root[data-ui-style="swiss-cli"] .device-row,
+:root[data-ui-style="swiss-cli"] .act-device,
+:root[data-ui-style="swiss-cli"] .version-mismatch,
+:root[data-ui-style="swiss-cli"] .share-qr-box,
+:root[data-ui-style="swiss-cli"] .share-qr-svg,
+:root[data-ui-style="swiss-cli"] .share-error,
+:root[data-ui-style="swiss-cli"] .pair-inline-bar,
+:root[data-ui-style="swiss-cli"] .pair-inline-input {
   border-radius: 0px;
 }
 
@@ -1847,6 +1920,98 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   padding: 5px 8px;
 }
 
+:root[data-ui-style="swiss-cli"] .active-device-banner {
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-left: 2px solid var(--md-on-ok-container);
+  padding: 6px 10px;
+}
+
+:root[data-ui-style="swiss-cli"] .active-device-banner .tonal-btn {
+  background: transparent;
+  color: var(--md-on-surface);
+  border: 1px solid var(--md-outline);
+}
+
+:root[data-ui-style="swiss-cli"] .active-device-banner .tonal-btn:hover {
+  background: var(--md-surface-high);
+}
+
+:root[data-ui-style="swiss-cli"] .device-select {
+  height: 26px;
+  padding: 0 8px;
+  background: var(--md-bg);
+  color: var(--md-on-surface);
+  border: 1px solid var(--md-outline);
+  font-family: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  font-size: 12px;
+}
+
+:root[data-ui-style="swiss-cli"] .device-row {
+  background: transparent;
+  border: 1px solid var(--md-outline-variant);
+  padding: 10px 12px;
+}
+
+:root[data-ui-style="swiss-cli"] .device-row.is-active {
+  background: var(--md-surface);
+  border-color: var(--md-on-surface);
+}
+
+:root[data-ui-style="swiss-cli"] .version-mismatch {
+  background: transparent;
+  border: 1px solid var(--md-on-warn-container);
+  color: var(--md-on-warn-container);
+  padding: 0 6px;
+}
+
+:root[data-ui-style="swiss-cli"] .act-device {
+  background: transparent;
+  border: 1px solid var(--md-outline-variant);
+  color: var(--md-on-surface-variant);
+  padding: 0 5px;
+}
+
+:root[data-ui-style="swiss-cli"] .act-device.is-remote {
+  border-color: var(--md-on-surface);
+  color: var(--md-on-surface);
+  background: transparent;
+}
+
+:root[data-ui-style="swiss-cli"] .update-cta {
+  height: 30px;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid var(--md-on-ok-container);
+  color: var(--md-on-ok-container);
+}
+
+:root[data-ui-style="swiss-cli"] .update-cta:hover {
+  background: var(--md-surface);
+}
+
+:root[data-ui-style="swiss-cli"] .pair-inline-bar {
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  padding: 8px 10px;
+}
+
+:root[data-ui-style="swiss-cli"] .pair-inline-input {
+  height: 26px;
+  background: var(--md-bg);
+  border: 1px solid var(--md-outline);
+}
+
+:root[data-ui-style="swiss-cli"] .compact-cta {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  border: 1px solid var(--md-primary);
+}
+
 /* ==========================================================================
    Interface Style 4: Powerline / tmux Stream (Starship / Oh My Zsh)
    ========================================================================== */
@@ -1962,7 +2127,17 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="powerline"] .count-tag,
 :root[data-ui-style="powerline"] .instr-block,
 :root[data-ui-style="powerline"] .directive-row,
-:root[data-ui-style="powerline"] .skill-code-view {
+:root[data-ui-style="powerline"] .skill-code-view,
+:root[data-ui-style="powerline"] .active-device-banner,
+:root[data-ui-style="powerline"] .device-select,
+:root[data-ui-style="powerline"] .device-row,
+:root[data-ui-style="powerline"] .act-device,
+:root[data-ui-style="powerline"] .version-mismatch,
+:root[data-ui-style="powerline"] .share-qr-box,
+:root[data-ui-style="powerline"] .share-qr-svg,
+:root[data-ui-style="powerline"] .share-error,
+:root[data-ui-style="powerline"] .pair-inline-bar,
+:root[data-ui-style="powerline"] .pair-inline-input {
   border-radius: 0px;
 }
 
@@ -2394,4 +2569,80 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="powerline"] .ngrok-settings-box {
   background: #14161A;
   border-color: #2E3440;
+}
+
+:root[data-ui-style="powerline"] .active-device-banner {
+  margin: 0;
+  padding: 6px 14px;
+  background: #182028;
+  color: #ECEFF4;
+  border-bottom: 1px solid #2E3440;
+  border-left: 3px solid #A3BE8C;
+}
+
+:root[data-ui-style="powerline"] .active-device-banner .tonal-btn {
+  background: #232833;
+  border: 1px solid #4C566A;
+  color: #ECEFF4;
+}
+
+:root[data-ui-style="powerline"] .device-select {
+  height: 26px;
+  padding: 0 8px;
+  background: #14161A;
+  color: #ECEFF4;
+  border: 1px solid #3B4252;
+  font-family: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  font-size: 12px;
+}
+
+:root[data-ui-style="powerline"] .device-row {
+  background: #1A1D24;
+  border: 1px solid #2E3440;
+  padding: 10px 12px;
+}
+
+:root[data-ui-style="powerline"] .device-row.is-active {
+  background: #222833;
+  border-color: #88C0D0;
+}
+
+:root[data-ui-style="powerline"] .version-mismatch {
+  background: #3B3220;
+  border: 1px solid #6E5D36;
+  color: #EBCB8B;
+  padding: 0 6px;
+}
+
+:root[data-ui-style="powerline"] .act-device {
+  background: #1A1D24;
+  border: 1px solid #2E3440;
+  color: #8F9BB3;
+  padding: 0 5px;
+}
+
+:root[data-ui-style="powerline"] .act-device.is-remote {
+  background: #223026;
+  border-color: #3B5241;
+  color: #A3BE8C;
+}
+
+:root[data-ui-style="powerline"] .pair-inline-bar {
+  background: #1A1D24;
+  border: 1px solid #2E3440;
+}
+
+:root[data-ui-style="powerline"] .pair-inline-input {
+  height: 26px;
+  background: #14161A;
+  border: 1px solid #3B4252;
+}
+
+:root[data-ui-style="powerline"] .compact-cta {
+  height: 26px;
+  padding: 0 12px;
+  font-size: 12px;
+  background: #88C0D0;
+  color: #14161A;
+  border: none;
 }

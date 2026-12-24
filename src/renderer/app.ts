@@ -107,6 +107,11 @@ const el = {
   newSessionBtn: document.getElementById("new-session-btn") as HTMLButtonElement,
   skillSearchInput: document.getElementById("skill-search-input") as HTMLInputElement,
   previewEstablishBtn: document.getElementById("preview-establish-btn") as HTMLButtonElement,
+  pairCodeToggleBtn: document.getElementById("pair-code-toggle-btn") as HTMLButtonElement,
+  pairInlineBar: document.getElementById("pair-inline-bar") as HTMLDivElement,
+  pairCodeInput: document.getElementById("pair-code-input") as HTMLInputElement,
+  pairCodeSubmitBtn: document.getElementById("pair-code-submit-btn") as HTMLButtonElement,
+  pairCodeStatus: document.getElementById("pair-code-status") as HTMLSpanElement,
   copyPairUrlBtn: document.getElementById("copy-pair-url-btn") as HTMLButtonElement,
   discoverDevicesBtn: document.getElementById("discover-devices-btn") as HTMLButtonElement,
   activeDeviceBanner: document.getElementById("active-device-banner") as HTMLDivElement,
@@ -864,22 +869,31 @@ function renderSettingsValues(state: MediatorState): void {
   el.optTailnetAccess.checked = state.tailnetAccessEnabled;
 
   const u = state.updateState;
-  el.updateVersionLabel.textContent = `v${state.appVersion}`;
+  const modeTag = u.installMode === "dev-local" ? " (local dev)" : "";
+  el.updateVersionLabel.textContent = `v${state.appVersion}${modeTag}`;
   document.querySelectorAll<HTMLButtonElement>(".update-channel-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.channel === state.updateChannel);
   });
   el.updateCheckBtn.disabled = u.status === "checking" || u.status === "downloading";
-  el.updateApplyBtn.hidden = u.status !== "available";
+  const showApply = u.status === "available" || u.status === "downloaded";
+  el.updateApplyBtn.hidden = !showApply;
   el.updateApplyBtn.disabled = u.status === "downloading";
   if (u.status === "checking") {
     el.updateStatusText.textContent = "Checking GitHub releases...";
   } else if (u.status === "downloading") {
-    el.updateStatusText.textContent = `Downloading ${u.assetName || "update"}...`;
+    const pctText = u.progress > 0 ? ` (${u.progress}%)` : "";
+    el.updateStatusText.textContent = `Downloading ${u.assetName || "update"}${pctText}...`;
+  } else if (u.status === "downloaded") {
+    el.updateStatusText.textContent = u.message || `Downloaded ${u.assetName}.`;
+    el.updateApplyBtn.textContent = "Open folder";
   } else if (u.status === "available") {
-    el.updateStatusText.textContent = `Update available: v${u.latestVersion}`;
-    el.updateApplyBtn.textContent = `Update to v${u.latestVersion}`;
+    const chLabel = u.channel === "stable" ? "Stable" : "Experimental";
+    el.updateStatusText.textContent = u.message || `Update available: v${u.latestVersion}`;
+    el.updateApplyBtn.textContent = u.isChannelSwitch
+      ? `Switch to ${chLabel} v${u.latestVersion}`
+      : `Update to v${u.latestVersion}`;
   } else if (u.status === "up-to-date") {
-    el.updateStatusText.textContent = "You are on the latest version.";
+    el.updateStatusText.textContent = u.message || "You are on the latest version.";
   } else if (u.status === "error") {
     el.updateStatusText.textContent = u.error || "Could not check updates.";
   } else {
@@ -972,7 +986,7 @@ function renderDevices(state: MediatorState): void {
     });
     actions.append(useBtn);
 
-    if (!isLocal && peer.ephemeral) {
+    if (!isLocal && (peer.ephemeral || peer.transport !== "tailscale")) {
       const rmBtn = document.createElement("button");
       rmBtn.type = "button";
       rmBtn.className = "compact-pill-btn";
@@ -1025,7 +1039,7 @@ function renderShare(state: MediatorState): void {
     el.shareUrlText.textContent = s.url;
     el.shareCopyPayloadBtn.dataset.payload = s.payload;
     if (!s.expiresAt && s.transport === "lan") {
-      el.shareExpiryText.textContent = "Persistent LAN credentials active — survives restarts on this device.";
+      el.shareExpiryText.textContent = "Persistent LAN credentials active. Survives restarts on this device.";
     } else {
       const mins = Math.max(1, Math.round((s.expiresAt - Date.now()) / 60_000));
       el.shareExpiryText.textContent = `Token expires in ~${mins} min or when Pi-MCP closes.`;
@@ -1054,13 +1068,22 @@ function render(state: MediatorState): void {
   el.boundaryLabel.textContent = state.unrestricted ? "Full PC" : "Jailed";
   el.boundaryBtn.classList.toggle("active-warn", state.unrestricted);
 
-  const hasUpdate = state.updateState.status === "available" || state.updateState.status === "downloading";
+  const hasUpdate =
+    state.updateState.status === "available" ||
+    state.updateState.status === "downloading" ||
+    state.updateState.status === "downloaded";
   el.updateBtn.hidden = !hasUpdate;
   if (state.updateState.status === "downloading") {
-    el.updateBtn.textContent = "Updating...";
+    el.updateBtn.textContent =
+      state.updateState.progress > 0 ? `Updating ${state.updateState.progress}%` : "Updating...";
     el.updateBtn.disabled = true;
+  } else if (state.updateState.status === "downloaded") {
+    el.updateBtn.textContent = "Open update";
+    el.updateBtn.disabled = false;
   } else if (state.updateState.status === "available") {
-    el.updateBtn.textContent = `Update v${state.updateState.latestVersion}`;
+    el.updateBtn.textContent = state.updateState.isChannelSwitch
+      ? `Switch v${state.updateState.latestVersion}`
+      : `Update v${state.updateState.latestVersion}`;
     el.updateBtn.disabled = false;
   }
 
@@ -1150,6 +1173,7 @@ function switchTab(tab: "activity" | "skills" | "instructions" | "devices" | "sh
   el.panelShare.hidden = tab !== "share";
   el.skillSearchInput.hidden = tab !== "skills";
   el.previewEstablishBtn.hidden = tab !== "instructions";
+  el.pairCodeToggleBtn.hidden = tab !== "devices";
   el.copyPairUrlBtn.hidden = tab !== "devices";
   el.discoverDevicesBtn.hidden = tab !== "devices";
   if (tab === "devices") {
@@ -1267,6 +1291,47 @@ el.tabShare.addEventListener("click", () => switchTab("share"));
 
 el.discoverDevicesBtn.addEventListener("click", async () => {
   render(await window.piMcp.discoverDevices());
+});
+
+el.pairCodeToggleBtn.addEventListener("click", () => {
+  el.pairInlineBar.hidden = !el.pairInlineBar.hidden;
+  if (!el.pairInlineBar.hidden) {
+    el.pairCodeStatus.hidden = true;
+    el.pairCodeInput.focus();
+  }
+});
+
+async function submitInlinePairCode(): Promise<void> {
+  const code = el.pairCodeInput.value.trim();
+  if (!code) {
+    el.pairCodeStatus.hidden = false;
+    el.pairCodeStatus.className = "pair-inline-status is-err";
+    el.pairCodeStatus.textContent = "Paste a pairing code first.";
+    return;
+  }
+  el.pairCodeSubmitBtn.disabled = true;
+  el.pairCodeStatus.hidden = false;
+  el.pairCodeStatus.className = "pair-inline-status";
+  el.pairCodeStatus.textContent = "Pairing...";
+  try {
+    const res = await window.piMcp.claimPairingCode(code);
+    render(res.state);
+    el.pairCodeStatus.className = `pair-inline-status ${res.ok ? "is-ok" : "is-err"}`;
+    el.pairCodeStatus.textContent = res.message;
+    if (res.ok) {
+      el.pairCodeInput.value = "";
+    }
+  } finally {
+    el.pairCodeSubmitBtn.disabled = false;
+  }
+}
+
+el.pairCodeSubmitBtn.addEventListener("click", () => void submitInlinePairCode());
+el.pairCodeInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void submitInlinePairCode();
+  }
 });
 
 el.copyPairUrlBtn.addEventListener("click", async () => {
