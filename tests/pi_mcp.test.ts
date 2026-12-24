@@ -2117,6 +2117,11 @@ test("ephemeral /shot one-time image hosting: HEAD safe, attachment download, bu
 
     // 1. Local image read injects Controller publicUrl one-time link while keeping image block
     await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", { name: "establish", arguments: {} });
+    const toolsList = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/list", {});
+    const readTool = (toolsList.json.result as { tools: Array<{ name: string; description: string }> }).tools.find(
+      (t) => t.name === "read",
+    );
+    assert.match(readTool?.description || "", /one-time self-destructing HTTPS download URL/i);
     const localRead = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", {
       name: "read",
       arguments: { path: "sample.png" },

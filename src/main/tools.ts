@@ -677,10 +677,11 @@ function resizeImageIfPossible(
           };
         }
         if (resized) {
-          const outBuf = mimeType === "image/jpeg" ? target.toJPEG(jpegQuality) : target.toPNG();
+          const outMime = mimeType === "image/jpeg" ? "image/jpeg" : "image/png";
+          const outBuf = outMime === "image/jpeg" ? target.toJPEG(jpegQuality) : target.toPNG();
           return {
             data: outBuf,
-            mimeType,
+            mimeType: outMime,
             info: `${outSize.width}x${outSize.height} (from ${size.width}x${size.height})`,
           };
         }
@@ -812,7 +813,7 @@ export class PiToolset {
       {
         name: "read",
         description:
-          "Read a file or list a directory. For text files, returns numbered lines (supports offset/limit). For image files (.png, .jpg, .jpeg, .webp, .gif), returns the image directly.",
+          "Read a file or list a directory. For text files, returns numbered lines (supports offset/limit). For image files (.png, .jpg, .jpeg, .webp, .gif, .bmp), returns the image directly (plus a one-time self-destructing HTTPS download URL when a public tunnel is live, for text-only MCP clients).",
         annotations: {
           title: "Read File or Directory",
           readOnlyHint: true,
