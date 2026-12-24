@@ -213,11 +213,32 @@ export class DeviceRegistry {
       piMcpVersion: health?.version,
       role: health?.role ?? "node",
       trusted: true,
-      ephemeral: payload.transport !== "tailscale",
+      ephemeral: payload.transport !== "tailscale" && Boolean(payload.expiresAt),
       lastSeen: Date.now(),
     };
     this.devices.set(id, { peer, bearerToken: payload.token });
     return { ...peer };
+  }
+
+  public loadSavedDevices(saved: Array<{ id: string; name: string; url: string; os: string; transport: DevicePeer["transport"]; bearerToken: string }>): void {
+    for (const d of saved) {
+      if (this.devices.has(d.id)) continue;
+      this.devices.set(d.id, {
+        peer: {
+          id: d.id,
+          name: d.name,
+          url: d.url,
+          os: d.os,
+          transport: d.transport,
+          online: false,
+          piMcpDetected: false,
+          role: "node",
+          trusted: true,
+          ephemeral: false,
+        },
+        bearerToken: d.bearerToken,
+      });
+    }
   }
 
   public removeDevice(deviceId: string): boolean {

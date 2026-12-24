@@ -25,6 +25,8 @@ import type {
   TunnelProvider,
   TunnelState,
   UiStyle,
+  UpdateChannel,
+  UpdateState,
 } from "../shared/types";
 import { encodePairingPayload, renderQrSvg } from "../shared/pairing";
 import { Config } from "./config";
@@ -35,6 +37,7 @@ import { PiMCPServer } from "./server";
 import { SkillRegistry } from "./skills";
 import { TailscaleManager } from "./tailscale";
 import { hasLocalNgrokAuthToken, TunnelManager } from "./tunnel";
+import { checkUpstreamUpdate, downloadAndApplyUpdate, makeInitialUpdateState } from "./updater";
 
 const NO_FUNNEL = process.argv.includes("--no-funnel");
 
@@ -48,6 +51,7 @@ let activeTunnelProvider: ActiveTunnelProvider = "";
 let tunnelStatusNote = "";
 let tunnelError = "";
 let tailnetListenError = "";
+let updateState: UpdateState = makeInitialUpdateState(app.getVersion());
 let shareSession: ShareSessionState = {
   active: false,
   transport: "",
@@ -155,6 +159,10 @@ function buildState(): MediatorState {
     activeDeviceId: config.activeDeviceId,
     devices: mcpServer.deviceRegistry.listPeers(),
     shareSession: { ...shareSession },
+    persistLanShare: config.persistLanShare,
+    appVersion: app.getVersion(),
+    updateChannel: config.updateChannel,
+    updateState: { ...updateState },
   };
 }
 
@@ -406,6 +414,16 @@ async function syncTailnetListener(): Promise<void> {
   }
 }
 
+async function syncPersistentLanListener(): Promise<void> {
+  if (config.role !== "node" || !config.persistLanShare) {
+    if (shareSession.active && shareSession.transport === "lan" && !shareSession.expiresAt) {
+      await stopShareSessionFlow();
+    }
+    return;
+  }
+  await startShareSessionFlow("lan");
+}
+
 async function discoverTailnetDevices(): Promise<void> {
   if (config.role !== "controller") return;
   try {
@@ -421,8 +439,26 @@ async function discoverTailnetDevices(): Promise<void> {
     );
     mcpServer.deviceRegistry.mergeTailscalePeers(snap.peers, probes, snap.selfLogin, config.port);
   } catch {
-    // Tailscale not installed/signed in: keep any QR-claimed ephemeral devices visible
+    // Tailscale not installed/signed in: keep any QR-claimed/saved devices visible
   }
+  await Promise.all(
+    config.savedDevices.map(async (d) => {
+      const health = await probeDeviceHealth(d.url, 1_500);
+      mcpServer.deviceRegistry.upsertClaimedDevice(
+        {
+          v: 1,
+          url: d.url,
+          token: d.bearerToken,
+          name: health.hostname || d.name,
+          os: health.os || d.os,
+          transport: d.transport === "local" ? "lan" : d.transport,
+          deviceId: d.id,
+          expiresAt: 0,
+        },
+        health,
+      );
+    }),
+  );
 }
 
 async function stopShareSessionFlow(): Promise<void> {
@@ -444,7 +480,10 @@ async function stopShareSessionFlow(): Promise<void> {
 
 async function startShareSessionFlow(transport: "lan" | "cloudflare"): Promise<void> {
   await stopShareSessionFlow();
-  const { token, expiresAt } = mcpServer.issueEphemeralShareToken();
+  const isPersistentLan = transport === "lan" && config.persistLanShare;
+  const { token, expiresAt } = isPersistentLan
+    ? { token: config.ensurePersistentLanToken(), expiresAt: 0 }
+    : mcpServer.issueEphemeralShareToken();
   try {
     let url = "";
     if (transport === "lan") {
@@ -745,6 +784,8 @@ function registerIpcHandlers(): void {
     if (config.role === "controller") {
       await stopShareSessionFlow();
       void discoverTailnetDevices().then(() => emitState());
+    } else if (config.persistLanShare) {
+      await syncPersistentLanListener();
     }
     emitState();
     return buildState();
@@ -772,6 +813,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle("pi:removeDevice", (_e, deviceId: string) => {
     const id = String(deviceId || "");
     mcpServer.deviceRegistry.removeDevice(id);
+    config.removeSavedDevice(id);
     if (config.activeDeviceId === id) {
       config.setActiveDeviceId("local");
     }
@@ -788,6 +830,53 @@ function registerIpcHandlers(): void {
   ipcMain.handle("pi:stopShareSession", async () => {
     await stopShareSessionFlow();
     emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setPersistLanShare", async (_e, enabled: boolean) => {
+    config.setPersistLanShare(Boolean(enabled));
+    if (config.role === "node" && config.persistLanShare) {
+      await startShareSessionFlow("lan");
+    } else if (shareSession.active && shareSession.transport === "lan" && !shareSession.expiresAt) {
+      await stopShareSessionFlow();
+    }
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setUpdateChannel", async (_e, channel: UpdateChannel) => {
+    config.setUpdateChannel(channel);
+    updateState = { ...updateState, status: "checking", error: "" };
+    emitState();
+    updateState = await checkUpstreamUpdate(app.getVersion(), config.updateChannel);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:checkForUpdates", async () => {
+    updateState = { ...updateState, status: "checking", error: "" };
+    emitState();
+    updateState = await checkUpstreamUpdate(app.getVersion(), config.updateChannel);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:applyUpdate", async () => {
+    if (updateState.status !== "available" || !updateState.assetUrl) {
+      return buildState();
+    }
+    updateState = { ...updateState, status: "downloading", error: "" };
+    emitState();
+    try {
+      await downloadAndApplyUpdate(updateState, () => shutdownAndQuit());
+    } catch (err) {
+      updateState = {
+        ...updateState,
+        status: "error",
+        error: err instanceof Error ? err.message : String(err),
+      };
+      emitState();
+    }
     return buildState();
   });
 
@@ -819,11 +908,18 @@ if (!gotLock) {
     nativeTheme.on("updated", () => emitState());
 
     registerIpcHandlers();
+    mcpServer.deviceRegistry.loadSavedDevices(config.savedDevices);
     await mcpServer.start();
     await syncTailnetListener();
     if (config.role === "controller") {
       void discoverTailnetDevices().then(() => emitState());
+    } else if (config.persistLanShare) {
+      void syncPersistentLanListener().then(() => emitState());
     }
+    void checkUpstreamUpdate(app.getVersion(), config.updateChannel).then((res) => {
+      updateState = res;
+      emitState();
+    });
     createTray();
     createWindow();
 

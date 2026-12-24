@@ -7,6 +7,20 @@ export type ActiveTunnelProvider = "ngrok" | "cloudflare" | "ssh" | "tailscale" 
 export type SkillSource = "workspace" | "personal" | "plugin" | "global";
 export type DeviceRole = "controller" | "node";
 export type DeviceTransport = "local" | "tailscale" | "lan" | "cloudflare" | "ssh";
+export type UpdateChannel = "stable" | "experimental";
+export type UpdateStatus = "idle" | "checking" | "available" | "up-to-date" | "downloading" | "error";
+
+export interface UpdateState {
+  status: UpdateStatus;
+  currentVersion: string;
+  latestVersion: string;
+  latestTag: string;
+  releaseUrl: string;
+  assetName: string;
+  assetUrl: string;
+  error: string;
+  checkedAt: number;
+}
 
 export interface DevicePeer {
   id: string;
@@ -89,6 +103,8 @@ export interface ActivityEntry {
   outcome: ActivityOutcome;
   durationMs?: number;
   detail?: string;
+  deviceId?: string;
+  deviceName?: string;
 }
 
 export interface ConnectionInfo {
@@ -166,6 +182,10 @@ export interface MediatorState {
   activeDeviceId: string;
   devices: DevicePeer[];
   shareSession: ShareSessionState;
+  persistLanShare: boolean;
+  appVersion: string;
+  updateChannel: UpdateChannel;
+  updateState: UpdateState;
 }
 
 export interface PiMcpApi {
@@ -219,6 +239,10 @@ export interface PiMcpApi {
   removeDevice(deviceId: string): Promise<MediatorState>;
   startShareSession(transport: "lan" | "cloudflare"): Promise<MediatorState>;
   stopShareSession(): Promise<MediatorState>;
+  setPersistLanShare(enabled: boolean): Promise<MediatorState>;
+  setUpdateChannel(channel: UpdateChannel): Promise<MediatorState>;
+  checkForUpdates(): Promise<MediatorState>;
+  applyUpdate(): Promise<MediatorState>;
   quitApp(): Promise<void>;
   onStateChange(listener: (state: MediatorState) => void): () => void;
 }

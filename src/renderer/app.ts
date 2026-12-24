@@ -12,6 +12,7 @@ import type {
   ThemeMode,
   TunnelProvider,
   UiStyle,
+  UpdateChannel,
 } from "../shared/types.js";
 
 declare global {
@@ -60,6 +61,7 @@ let activeTab: "activity" | "skills" | "instructions" | "devices" | "share" = "a
 let revealSecrets = false;
 let skillFilter = "";
 let activityErrorsOnly = false;
+let activityDeviceFilter = "all";
 let hookSaveTimer: number | null = null;
 let currentModalSkillCmd = "";
 let currentModalFilePath = "";
@@ -73,6 +75,7 @@ const el = {
   funnelBtn: document.getElementById("funnel-btn") as HTMLButtonElement,
   funnelBtnLabel: document.getElementById("funnel-btn-label") as HTMLSpanElement,
   funnelSpinner: document.getElementById("funnel-spinner") as HTMLSpanElement,
+  updateBtn: document.getElementById("update-btn") as HTMLButtonElement,
   settingsBtn: document.getElementById("settings-btn") as HTMLButtonElement,
   errorBanner: document.getElementById("error-banner") as HTMLDivElement,
   errorBannerText: document.getElementById("error-banner-text") as HTMLSpanElement,
@@ -99,6 +102,7 @@ const el = {
   panelShare: document.getElementById("panel-share") as HTMLElement,
   skillsCount: document.getElementById("skills-count") as HTMLSpanElement,
   devicesCount: document.getElementById("devices-count") as HTMLSpanElement,
+  activityDeviceFilter: document.getElementById("activity-device-filter") as HTMLSelectElement,
   activityErrorsBtn: document.getElementById("activity-errors-btn") as HTMLButtonElement,
   newSessionBtn: document.getElementById("new-session-btn") as HTMLButtonElement,
   skillSearchInput: document.getElementById("skill-search-input") as HTMLInputElement,
@@ -107,12 +111,14 @@ const el = {
   discoverDevicesBtn: document.getElementById("discover-devices-btn") as HTMLButtonElement,
   activeDeviceBanner: document.getElementById("active-device-banner") as HTMLDivElement,
   activeDeviceText: document.getElementById("active-device-text") as HTMLSpanElement,
+  activeDeviceSelect: document.getElementById("active-device-select") as HTMLSelectElement,
   activeDeviceResetBtn: document.getElementById("active-device-reset-btn") as HTMLButtonElement,
   devicesList: document.getElementById("devices-list") as HTMLDivElement,
   shareStatusTag: document.getElementById("share-status-tag") as HTMLSpanElement,
   shareLanBtn: document.getElementById("share-lan-btn") as HTMLButtonElement,
   shareCfBtn: document.getElementById("share-cf-btn") as HTMLButtonElement,
   shareStopBtn: document.getElementById("share-stop-btn") as HTMLButtonElement,
+  optPersistLan: document.getElementById("opt-persist-lan") as HTMLInputElement,
   shareErrorText: document.getElementById("share-error-text") as HTMLDivElement,
   shareQrBox: document.getElementById("share-qr-box") as HTMLDivElement,
   shareQrSvg: document.getElementById("share-qr-svg") as HTMLDivElement,
@@ -141,6 +147,10 @@ const el = {
   ngrokDomainInput: document.getElementById("ngrok-domain-input") as HTMLInputElement,
   ngrokSaveBtn: document.getElementById("ngrok-save-btn") as HTMLButtonElement,
   optRememberBoundary: document.getElementById("opt-remember-boundary") as HTMLInputElement,
+  updateVersionLabel: document.getElementById("update-version-label") as HTMLSpanElement,
+  updateStatusText: document.getElementById("update-status-text") as HTMLSpanElement,
+  updateCheckBtn: document.getElementById("update-check-btn") as HTMLButtonElement,
+  updateApplyBtn: document.getElementById("update-apply-btn") as HTMLButtonElement,
   quitAppBtn: document.getElementById("quit-app-btn") as HTMLButtonElement,
   connUrl: document.getElementById("conn-url") as HTMLElement,
   connProviderLabel: document.getElementById("conn-provider-label") as HTMLSpanElement,
@@ -491,18 +501,57 @@ function renderAllowedGrants(dirs: string[]): void {
   }
 }
 
-function renderActivities(activities: ActivityEntry[], sessionEstablished: boolean): void {
+function renderActivities(state: MediatorState): void {
+  const activities = state.activities;
+  const sessionEstablished = state.sessionEstablished;
   el.newSessionBtn.hidden = activeTab !== "activity" || (!sessionEstablished && activities.length === 0);
   el.activityErrorsBtn.hidden = activeTab !== "activity" || activities.length === 0;
   el.activityErrorsBtn.setAttribute("aria-pressed", String(activityErrorsOnly));
 
-  const visible = activityErrorsOnly
+  const isController = state.role === "controller";
+  el.activityDeviceFilter.hidden = activeTab !== "activity" || !isController;
+  if (isController) {
+    const knownDevices = new Map<string, string>();
+    knownDevices.set("local", "This PC");
+    for (const d of state.devices) {
+      knownDevices.set(d.id, d.name);
+    }
+    for (const a of activities) {
+      if (a.deviceId && !knownDevices.has(a.deviceId)) {
+        knownDevices.set(a.deviceId, a.deviceName || a.deviceId);
+      }
+    }
+    if (activityDeviceFilter !== "all" && !knownDevices.has(activityDeviceFilter)) {
+      activityDeviceFilter = "all";
+    }
+    const desiredValues = ["all", ...Array.from(knownDevices.keys())];
+    const currentValues = Array.from(el.activityDeviceFilter.options).map((o) => o.value);
+    if (desiredValues.join("|") !== currentValues.join("|")) {
+      el.activityDeviceFilter.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "all";
+      allOpt.textContent = "All devices";
+      el.activityDeviceFilter.appendChild(allOpt);
+      for (const [id, name] of knownDevices.entries()) {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = name;
+        el.activityDeviceFilter.appendChild(opt);
+      }
+    }
+    el.activityDeviceFilter.value = activityDeviceFilter;
+  }
+
+  let visible = activityErrorsOnly
     ? activities.filter((a) => a.outcome === "error" || a.outcome === "denied" || a.outcome === "blocked")
     : activities;
+  if (isController && activityDeviceFilter !== "all") {
+    visible = visible.filter((a) => (a.deviceId || "local") === activityDeviceFilter);
+  }
 
   if (visible.length === 0) {
     el.activityList.innerHTML = `<div class="empty-state">${
-      activities.length === 0 ? "No tool calls yet." : "No errors or blocked calls."
+      activities.length === 0 ? "No tool calls yet." : "No matching tool calls."
     }</div>`;
     return;
   }
@@ -530,14 +579,22 @@ function renderActivities(activities: ActivityEntry[], sessionEstablished: boole
     outcome.className = `outcome-badge outcome-${act.outcome}`;
     outcome.textContent = act.outcome;
 
-    summary.append(timeEl, toolEl, sumEl, outcome);
+    if (isController && (activityDeviceFilter === "all" || (act.deviceId && act.deviceId !== "local"))) {
+      const devEl = document.createElement("span");
+      devEl.className = `act-device${act.deviceId && act.deviceId !== "local" ? " is-remote" : ""}`;
+      devEl.textContent = act.deviceName || (act.deviceId === "local" || !act.deviceId ? "This PC" : act.deviceId);
+      summary.append(timeEl, devEl, toolEl, sumEl, outcome);
+    } else {
+      summary.append(timeEl, toolEl, sumEl, outcome);
+    }
 
     const detailBody = document.createElement("div");
     detailBody.className = "activity-detail";
 
+    const devLine = act.deviceName ? `Device: ${act.deviceName}\n` : "";
     const dur = typeof act.durationMs === "number" ? `Duration: ${act.durationMs}ms\n` : "";
     const det = act.detail ? `\nResult:\n${act.detail}` : "";
-    const fullText = `${act.timestamp} ${act.toolName} (${act.outcome})\n${dur}Arguments:\n${act.argsJson}${det}`;
+    const fullText = `${act.timestamp} ${act.toolName} (${act.outcome})\n${devLine}${dur}Arguments:\n${act.argsJson}${det}`;
 
     const detailHead = document.createElement("div");
     detailHead.className = "activity-detail-head";
@@ -552,7 +609,7 @@ function renderActivities(activities: ActivityEntry[], sessionEstablished: boole
     detailHead.appendChild(copyRowBtn);
 
     const pre = document.createElement("div");
-    pre.textContent = `${dur}Arguments:\n${act.argsJson}${det}`;
+    pre.textContent = `${devLine}${dur}Arguments:\n${act.argsJson}${det}`;
 
     detailBody.append(detailHead, pre);
     details.append(summary, detailBody);
@@ -805,6 +862,29 @@ function renderSettingsValues(state: MediatorState): void {
   });
   el.optTailnetRow.hidden = state.role !== "node";
   el.optTailnetAccess.checked = state.tailnetAccessEnabled;
+
+  const u = state.updateState;
+  el.updateVersionLabel.textContent = `v${state.appVersion}`;
+  document.querySelectorAll<HTMLButtonElement>(".update-channel-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.channel === state.updateChannel);
+  });
+  el.updateCheckBtn.disabled = u.status === "checking" || u.status === "downloading";
+  el.updateApplyBtn.hidden = u.status !== "available";
+  el.updateApplyBtn.disabled = u.status === "downloading";
+  if (u.status === "checking") {
+    el.updateStatusText.textContent = "Checking GitHub releases...";
+  } else if (u.status === "downloading") {
+    el.updateStatusText.textContent = `Downloading ${u.assetName || "update"}...`;
+  } else if (u.status === "available") {
+    el.updateStatusText.textContent = `Update available: v${u.latestVersion}`;
+    el.updateApplyBtn.textContent = `Update to v${u.latestVersion}`;
+  } else if (u.status === "up-to-date") {
+    el.updateStatusText.textContent = "You are on the latest version.";
+  } else if (u.status === "error") {
+    el.updateStatusText.textContent = u.error || "Could not check updates.";
+  } else {
+    el.updateStatusText.textContent = `Channel: ${state.updateChannel}`;
+  }
 }
 
 function renderDevices(state: MediatorState): void {
@@ -824,9 +904,28 @@ function renderDevices(state: MediatorState): void {
   const activePeer = state.devices.find((d) => d.id === state.activeDeviceId);
   if (isController && state.activeDeviceId !== "local" && activePeer) {
     el.activeDeviceBanner.hidden = false;
-    el.activeDeviceText.textContent = `Routing commands to ${activePeer.name} (${activePeer.os}, ${activePeer.transport})`;
+    el.activeDeviceText.textContent = `Routing to ${activePeer.name} (${activePeer.os}, ${activePeer.transport})`;
   } else {
     el.activeDeviceBanner.hidden = true;
+  }
+  if (isController) {
+    const opts: Array<{ id: string; label: string; disabled: boolean }> = [
+      { id: "local", label: "This PC", disabled: false },
+      ...state.devices.map((d) => ({
+        id: d.id,
+        label: `${d.name}${d.online ? "" : " (offline)"}`,
+        disabled: !d.online || !d.piMcpDetected,
+      })),
+    ];
+    el.activeDeviceSelect.innerHTML = "";
+    for (const o of opts) {
+      const opt = document.createElement("option");
+      opt.value = o.id;
+      opt.textContent = o.label;
+      opt.disabled = o.disabled && o.id !== state.activeDeviceId;
+      el.activeDeviceSelect.appendChild(opt);
+    }
+    el.activeDeviceSelect.value = state.activeDeviceId;
   }
 
   el.devicesList.innerHTML = "";
@@ -848,6 +947,12 @@ function renderDevices(state: MediatorState): void {
     badge.className = "skill-source";
     badge.textContent = `${peer.os} · ${peer.transport}`;
     top.append(dot, name, badge);
+    if (!isLocal && peer.piMcpVersion && peer.piMcpVersion.replace(/^v/i, "") !== state.appVersion.replace(/^v/i, "")) {
+      const mm = document.createElement("span");
+      mm.className = "version-mismatch";
+      mm.textContent = `v${peer.piMcpVersion} mismatch`;
+      top.append(mm);
+    }
     const sub = document.createElement("div");
     sub.className = "directive-path";
     sub.textContent = isLocal
@@ -905,17 +1010,26 @@ function renderDevices(state: MediatorState): void {
 
 function renderShare(state: MediatorState): void {
   const s = state.shareSession;
+  el.optPersistLan.checked = state.persistLanShare;
   el.shareStopBtn.hidden = !s.active;
   el.shareErrorText.hidden = !s.error;
   el.shareErrorText.textContent = s.error || "";
-  el.shareStatusTag.textContent = s.active ? `Live (${s.transport})` : "Idle";
+  el.shareStatusTag.textContent = s.active
+    ? s.transport === "lan" && !s.expiresAt
+      ? "Persistent LAN"
+      : `Live (${s.transport})`
+    : "Idle";
   el.shareQrBox.hidden = !s.active;
   if (s.active) {
     el.shareQrSvg.innerHTML = s.qrSvg;
     el.shareUrlText.textContent = s.url;
     el.shareCopyPayloadBtn.dataset.payload = s.payload;
-    const mins = Math.max(1, Math.round((s.expiresAt - Date.now()) / 60_000));
-    el.shareExpiryText.textContent = `Token expires in ~${mins} min or when Pi-MCP closes.`;
+    if (!s.expiresAt && s.transport === "lan") {
+      el.shareExpiryText.textContent = "Persistent LAN credentials active — survives restarts on this device.";
+    } else {
+      const mins = Math.max(1, Math.round((s.expiresAt - Date.now()) / 60_000));
+      el.shareExpiryText.textContent = `Token expires in ~${mins} min or when Pi-MCP closes.`;
+    }
   } else {
     el.shareQrSvg.innerHTML = "";
     el.shareUrlText.textContent = "";
@@ -939,6 +1053,16 @@ function render(state: MediatorState): void {
 
   el.boundaryLabel.textContent = state.unrestricted ? "Full PC" : "Jailed";
   el.boundaryBtn.classList.toggle("active-warn", state.unrestricted);
+
+  const hasUpdate = state.updateState.status === "available" || state.updateState.status === "downloading";
+  el.updateBtn.hidden = !hasUpdate;
+  if (state.updateState.status === "downloading") {
+    el.updateBtn.textContent = "Updating...";
+    el.updateBtn.disabled = true;
+  } else if (state.updateState.status === "available") {
+    el.updateBtn.textContent = `Update v${state.updateState.latestVersion}`;
+    el.updateBtn.disabled = false;
+  }
 
   const isTransitioning = state.tunnelState === "starting" || state.tunnelState === "stopping";
   el.funnelBtn.disabled = isTransitioning || state.tunnelProvider === "local";
@@ -999,7 +1123,7 @@ function render(state: MediatorState): void {
   renderApprovals(state.pendingApprovals);
   renderRunningTasks(state.runningTasks);
   renderAllowedGrants(state.sessionAllowedDirs);
-  renderActivities(state.activities, state.sessionEstablished);
+  renderActivities(state);
   renderSkills(state.skills, state.mutedSkills);
   renderInstructions(state);
   renderDevices(state);
@@ -1190,7 +1314,7 @@ document.querySelectorAll<HTMLButtonElement>(".role-pill").forEach((btn) => {
 
 el.activityErrorsBtn.addEventListener("click", () => {
   activityErrorsOnly = !activityErrorsOnly;
-  if (currentState) renderActivities(currentState.activities, currentState.sessionEstablished);
+  if (currentState) renderActivities(currentState);
 });
 
 el.newSessionBtn.addEventListener("click", async () => {
@@ -1349,6 +1473,38 @@ document.querySelectorAll<HTMLButtonElement>(".copy-btn").forEach((btn) => {
 
 el.quitAppBtn.addEventListener("click", async () => {
   await window.piMcp.quitApp();
+});
+
+el.activityDeviceFilter.addEventListener("change", () => {
+  activityDeviceFilter = el.activityDeviceFilter.value || "all";
+  if (currentState) renderActivities(currentState);
+});
+
+el.activeDeviceSelect.addEventListener("change", async () => {
+  render(await window.piMcp.selectDevice(el.activeDeviceSelect.value || "local"));
+});
+
+el.optPersistLan.addEventListener("change", async () => {
+  render(await window.piMcp.setPersistLanShare(el.optPersistLan.checked));
+});
+
+el.updateBtn.addEventListener("click", async () => {
+  render(await window.piMcp.applyUpdate());
+});
+
+el.updateApplyBtn.addEventListener("click", async () => {
+  render(await window.piMcp.applyUpdate());
+});
+
+el.updateCheckBtn.addEventListener("click", async () => {
+  render(await window.piMcp.checkForUpdates());
+});
+
+document.querySelectorAll<HTMLButtonElement>(".update-channel-pill").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const ch = (btn.dataset.channel === "stable" ? "stable" : "experimental") as UpdateChannel;
+    render(await window.piMcp.setUpdateChannel(ch));
+  });
 });
 
 setInterval(() => {

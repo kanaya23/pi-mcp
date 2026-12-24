@@ -41,6 +41,8 @@
           <span id="boundary-label">Jailed</span>
         </button>
 
+        <button id="update-btn" class="tonal-btn update-cta" type="button" hidden>Update</button>
+
         <button id="funnel-btn" class="primary-cta" type="button">
           <span id="funnel-spinner" class="spinner" hidden aria-hidden="true"></span>
           <span id="funnel-btn-label">Start Tunnel</span>
@@ -70,6 +72,7 @@
     <div id="active-device-banner" class="active-device-banner" aria-live="polite" hidden>
       <span class="device-dot online"></span>
       <span id="active-device-text" class="active-device-text"></span>
+      <select id="active-device-select" class="device-select" aria-label="Active target device"></select>
       <button id="active-device-reset-btn" class="tonal-btn" type="button">Use This PC</button>
     </div>
 
@@ -122,6 +125,9 @@
         </div>
 
         <div class="tab-actions">
+          <select id="activity-device-filter" class="device-select" aria-label="Filter activity by device" hidden>
+            <option value="all">All devices</option>
+          </select>
           <button id="activity-errors-btn" class="filter-chip" type="button" aria-pressed="false" hidden>Errors only</button>
           <button id="new-session-btn" class="text-btn" type="button" hidden>New Session</button>
           <input id="skill-search-input" class="search-input" type="search" placeholder="Filter skills (/web-xray, ce...)" aria-label="Filter skills" hidden />
@@ -191,6 +197,10 @@
               <button id="share-cf-btn" class="tonal-btn" type="button">Share via Cloudflared</button>
               <button id="share-stop-btn" class="danger-outlined-btn" type="button" hidden>Stop Sharing</button>
             </div>
+            <label class="switch-row compact-switch-row">
+              <span>Persist LAN credentials across restarts (always-on VM/laptop)</span>
+              <input id="opt-persist-lan" type="checkbox" />
+            </label>
             <div id="share-error-text" class="share-error" hidden></div>
             <div id="share-qr-box" class="share-qr-box" hidden>
               <div id="share-qr-svg" class="share-qr-svg"></div>
@@ -354,6 +364,23 @@
             <button class="style-pill" type="button" data-ui-style="material">Material You</button>
             <button class="style-pill" type="button" data-ui-style="swiss-cli">Swiss CLI</button>
             <button class="style-pill" type="button" data-ui-style="powerline">Powerline</button>
+          </div>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="theme-row">
+          <span class="field-label">Updates <span id="update-version-label" class="field-label-tag"></span></span>
+          <div class="theme-pills" role="radiogroup" aria-label="Update channel">
+            <button class="update-channel-pill" type="button" data-channel="stable">Stable</button>
+            <button class="update-channel-pill" type="button" data-channel="experimental">Experimental</button>
+          </div>
+        </div>
+        <div class="inline-row">
+          <span id="update-status-text" class="dialog-sub"></span>
+          <div style="display:flex;gap:8px;">
+            <button id="update-check-btn" class="text-btn" type="button">Check for updates</button>
+            <button id="update-apply-btn" class="tonal-btn" type="button" hidden>Update now</button>
           </div>
         </div>
       </div>

@@ -559,6 +559,54 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   gap: 8px;
 }
 
+.device-select {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--md-outline-variant);
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.act-device {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: var(--md-surface-high);
+  color: var(--md-on-surface-variant);
+  white-space: nowrap;
+}
+
+.act-device.is-remote {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+
+.version-mismatch {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+}
+
+.update-cta {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+
+.compact-switch-row {
+  margin-top: 8px;
+  padding: 6px 0 0;
+  font-size: 12px;
+  color: var(--md-on-surface-variant);
+}
+
 .search-input {
   width: 240px;
   height: 34px;

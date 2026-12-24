@@ -177,9 +177,15 @@ export class PiMCPServer {
   }
 
   public hasValidEphemeralToken(authHeader: string): boolean {
-    if (!this.ephemeralShareToken || Date.now() > this.ephemeralShareExpiresAt) return false;
     if (!authHeader.startsWith("Bearer ")) return false;
     const provided = Buffer.from(authHeader.slice(7).trim(), "utf-8");
+    if (this.config.persistLanShare && this.config.persistentLanToken) {
+      const persistent = Buffer.from(this.config.persistentLanToken, "utf-8");
+      if (provided.length === persistent.length && crypto.timingSafeEqual(provided, persistent)) {
+        return true;
+      }
+    }
+    if (!this.ephemeralShareToken || Date.now() > this.ephemeralShareExpiresAt) return false;
     const expected = Buffer.from(this.ephemeralShareToken, "utf-8");
     if (provided.length !== expected.length) return false;
     return crypto.timingSafeEqual(provided, expected);
@@ -698,6 +704,16 @@ export class PiMCPServer {
         }
         const health = await probeDeviceHealth(payload.url, 3_500);
         const device = this.deviceRegistry.upsertClaimedDevice(payload, health.ok ? health : undefined);
+        if (payload.transport === "lan" && !payload.expiresAt) {
+          this.config.upsertSavedDevice({
+            id: device.id,
+            name: device.name,
+            url: device.url,
+            os: device.os,
+            transport: device.transport,
+            bearerToken: payload.token,
+          });
+        }
         this.onDevicesChange?.();
         this.onActivityChange?.();
         this._sendJson(req, res, 200, { ok: true, device, reachable: health.ok });
@@ -835,11 +851,36 @@ export class PiMCPServer {
           headers,
         };
       }
+      const isToolCall = method === "tools/call";
+      const toolName = isToolCall ? String(params.name || "unknown") : "";
+      const toolArgs =
+        isToolCall && params.arguments && typeof params.arguments === "object"
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      const actId = isToolCall ? crypto.randomBytes(6).toString("hex") : "";
+      const started = Date.now();
+      if (isToolCall) {
+        this._recordActivity({
+          id: actId,
+          timestamp: tsNow(),
+          toolName,
+          summary: summarizeArgs(toolName, toolArgs),
+          argsJson: JSON.stringify(toolArgs, null, 2),
+          outcome: "pending",
+          deviceId: targetRec.peer.id,
+          deviceName: targetRec.peer.name,
+        });
+      }
       try {
         const forwarded = await proxyMcpRpc(targetRec.peer.url, rpc, {
           bearerToken: targetRec.bearerToken,
         });
+        const durationMs = Date.now() - started;
         if (forwarded.status >= 400) {
+          const errMsg = `Remote device ${targetRec.peer.name} returned HTTP ${forwarded.status}.`;
+          if (isToolCall) {
+            this._updateActivity(actId, { outcome: "error", durationMs, detail: errMsg });
+          }
           return {
             response: isNotification
               ? null
@@ -848,14 +889,37 @@ export class PiMCPServer {
                   id: reqId,
                   error: {
                     code: -32003,
-                    message: `Remote device ${targetRec.peer.name} returned HTTP ${forwarded.status}.`,
+                    message: errMsg,
                   },
                 },
             headers,
           };
         }
+        if (isToolCall) {
+          const resObj = forwarded.body?.result as Record<string, unknown> | undefined;
+          const isErr = Boolean(resObj?.isError || forwarded.body?.error);
+          let detail = "";
+          if (forwarded.body?.error && typeof forwarded.body.error === "object") {
+            detail = String((forwarded.body.error as Record<string, unknown>).message || JSON.stringify(forwarded.body.error));
+          } else if (Array.isArray(resObj?.content)) {
+            detail = (resObj.content as Array<Record<string, unknown>>)
+              .map((c) => (typeof c.text === "string" ? c.text : c.type === "image" ? "[image]" : ""))
+              .filter(Boolean)
+              .join("\n")
+              .slice(0, 8000);
+          }
+          this._updateActivity(actId, {
+            outcome: isErr ? "error" : "ok",
+            durationMs,
+            detail,
+          });
+        }
         return { response: isNotification ? null : forwarded.body, headers };
       } catch (err) {
+        const errMsg = `Could not reach remote device ${targetRec.peer.name}: ${err instanceof Error ? err.message : String(err)}`;
+        if (isToolCall) {
+          this._updateActivity(actId, { outcome: "error", durationMs: Date.now() - started, detail: errMsg });
+        }
         return {
           response: isNotification
             ? null
@@ -864,7 +928,7 @@ export class PiMCPServer {
                 id: reqId,
                 error: {
                   code: -32004,
-                  message: `Could not reach remote device ${targetRec.peer.name}: ${err instanceof Error ? err.message : String(err)}`,
+                  message: errMsg,
                 },
               },
           headers,
@@ -1131,6 +1195,8 @@ export class PiMCPServer {
       summary,
       argsJson: JSON.stringify(toolArgs, null, 2),
       outcome: "pending",
+      deviceId: "local",
+      deviceName: "This PC",
     });
 
     const evaluation = evaluateToolCall(toolName, toolArgs, {

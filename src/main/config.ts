@@ -4,12 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import type {
   DeviceRole,
+  DeviceTransport,
   InstructionsConfig,
   SecurityMode,
   ThemeMode,
   TunnelProvider,
   UiStyle,
+  UpdateChannel,
 } from "../shared/types";
+
+export interface SavedPairedDevice {
+  id: string;
+  name: string;
+  url: string;
+  os: string;
+  transport: DeviceTransport;
+  bearerToken: string;
+}
 
 export interface MediatorConfigOptions {
   host?: string;
@@ -32,6 +43,8 @@ export interface MediatorConfigOptions {
   tailnetAccessEnabled?: boolean;
   trustedControllerLogins?: string[];
   activeDeviceId?: string;
+  persistLanShare?: boolean;
+  updateChannel?: UpdateChannel;
 }
 
 interface StoredCredentials {
@@ -41,6 +54,8 @@ interface StoredCredentials {
   bearer_token?: string;
   ngrok_auth_token?: string;
   device_id?: string;
+  persistent_lan_token?: string;
+  saved_devices?: SavedPairedDevice[];
 }
 
 interface StoredPrefs {
@@ -63,6 +78,8 @@ interface StoredPrefs {
   tailnetAccessEnabled?: boolean;
   trustedControllerLogins?: string[];
   activeDeviceId?: string;
+  persistLanShare?: boolean;
+  updateChannel?: UpdateChannel;
 }
 
 function sanitizeDomain(raw: string): string {
@@ -140,6 +157,10 @@ export class Config {
   public tailnetAccessEnabled = false;
   public trustedControllerLogins: string[] = [];
   public activeDeviceId = "local";
+  public persistLanShare = false;
+  public persistentLanToken = "";
+  public savedDevices: SavedPairedDevice[] = [];
+  public updateChannel: UpdateChannel = "experimental";
 
   private readonly _persistPrefs: boolean;
 
@@ -189,6 +210,8 @@ export class Config {
         )
       : [];
     this.activeDeviceId = String(opts.activeDeviceId ?? prefs.activeDeviceId ?? "local").trim() || "local";
+    this.persistLanShare = opts.persistLanShare ?? prefs.persistLanShare ?? false;
+    this.updateChannel = (opts.updateChannel ?? prefs.updateChannel) === "stable" ? "stable" : "experimental";
     this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
     this.workspaceBoundaries =
       prefs.workspaceBoundaries && typeof prefs.workspaceBoundaries === "object"
@@ -310,6 +333,8 @@ export class Config {
       tailnetAccessEnabled: this.tailnetAccessEnabled,
       trustedControllerLogins: this.trustedControllerLogins,
       activeDeviceId: this.activeDeviceId,
+      persistLanShare: this.persistLanShare,
+      updateChannel: this.updateChannel,
     };
     atomicWriteJson(this.prefsPath, payload);
   }
@@ -322,6 +347,8 @@ export class Config {
       bearer_token: this.bearerToken,
       device_id: this.deviceId,
       ...(this.ngrokAuthToken ? { ngrok_auth_token: this.ngrokAuthToken } : {}),
+      ...(this.persistentLanToken ? { persistent_lan_token: this.persistentLanToken } : {}),
+      ...(this.savedDevices.length > 0 ? { saved_devices: this.savedDevices } : {}),
     };
     atomicWriteJson(this.configPath, newData);
   }
@@ -360,6 +387,10 @@ export class Config {
       overrideNgrokToken ??
       (process.env.NGROK_AUTHTOKEN || saved.ngrok_auth_token || "")
     ).trim();
+    this.persistentLanToken = typeof saved.persistent_lan_token === "string" ? saved.persistent_lan_token : "";
+    this.savedDevices = Array.isArray(saved.saved_devices)
+      ? saved.saved_devices.filter((d) => d && typeof d.id === "string" && typeof d.url === "string" && typeof d.bearerToken === "string")
+      : [];
 
     if (
       saved.client_id !== this.clientId ||
@@ -539,6 +570,46 @@ export class Config {
 
   public setActiveDeviceId(deviceId: string): void {
     this.activeDeviceId = this.role === "controller" ? String(deviceId || "local").trim() || "local" : "local";
+    this._savePrefs();
+  }
+
+  public setPersistLanShare(enabled: boolean): void {
+    this.persistLanShare = this.role === "node" ? Boolean(enabled) : false;
+    if (this.persistLanShare && !this.persistentLanToken) {
+      this.persistentLanToken = tokenUrlSafe(32);
+    }
+    this._saveCredentials();
+    this._savePrefs();
+  }
+
+  public ensurePersistentLanToken(): string {
+    if (!this.persistentLanToken) {
+      this.persistentLanToken = tokenUrlSafe(32);
+      this._saveCredentials();
+    }
+    return this.persistentLanToken;
+  }
+
+  public upsertSavedDevice(device: SavedPairedDevice): void {
+    const idx = this.savedDevices.findIndex((d) => d.id === device.id);
+    if (idx >= 0) {
+      this.savedDevices[idx] = { ...device };
+    } else {
+      this.savedDevices.push({ ...device });
+    }
+    this._saveCredentials();
+  }
+
+  public removeSavedDevice(deviceId: string): void {
+    const next = this.savedDevices.filter((d) => d.id !== deviceId);
+    if (next.length !== this.savedDevices.length) {
+      this.savedDevices = next;
+      this._saveCredentials();
+    }
+  }
+
+  public setUpdateChannel(channel: UpdateChannel): void {
+    this.updateChannel = channel === "stable" ? "stable" : "experimental";
     this._savePrefs();
   }
 }

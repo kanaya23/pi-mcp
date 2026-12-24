@@ -9,6 +9,7 @@ import type {
   ThemeMode,
   TunnelProvider,
   UiStyle,
+  UpdateChannel,
 } from "../shared/types";
 
 const api: PiMcpApi = {
@@ -77,6 +78,12 @@ const api: PiMcpApi = {
   startShareSession: (transport: "lan" | "cloudflare") =>
     ipcRenderer.invoke("pi:startShareSession", transport) as Promise<MediatorState>,
   stopShareSession: () => ipcRenderer.invoke("pi:stopShareSession") as Promise<MediatorState>,
+  setPersistLanShare: (enabled: boolean) =>
+    ipcRenderer.invoke("pi:setPersistLanShare", enabled) as Promise<MediatorState>,
+  setUpdateChannel: (channel: UpdateChannel) =>
+    ipcRenderer.invoke("pi:setUpdateChannel", channel) as Promise<MediatorState>,
+  checkForUpdates: () => ipcRenderer.invoke("pi:checkForUpdates") as Promise<MediatorState>,
+  applyUpdate: () => ipcRenderer.invoke("pi:applyUpdate") as Promise<MediatorState>,
   quitApp: () => ipcRenderer.invoke("pi:quitApp") as Promise<void>,
   onStateChange: (listener: (state: MediatorState) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: MediatorState) => listener(state);
