@@ -15,7 +15,6 @@
     "sourceMap": false
   },
   "include": [
-    "src/renderer/**/*.ts",
-    "src/shared/**/*.ts"
+    "src/renderer/**/*.ts"
   ]
 }

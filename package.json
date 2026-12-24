@@ -9,7 +9,7 @@
     "build:main": "tsc -p tsconfig.json",
     "build:renderer": "tsc -p tsconfig.renderer.json",
     "build:assets": "node scripts/copy-renderer.mjs",
-    "build": "npm run build:main && npm run build:renderer && npm run build:assets",
+    "build": "npm run build:renderer && npm run build:main && npm run build:assets",
     "start": "npm run build && electron .",
     "start:headless": "npm run build:main && node out/main/cli.js",
     "test": "tsc -p tsconfig.test.json && node --test out-test/tests/*.test.js",
