@@ -5,7 +5,64 @@ import path from "node:path";
 import type { InstallMode, UpdateChannel, UpdateState } from "../shared/types";
 
 const GITHUB_REPO = "kanaya23/pi-mcp";
+const RELEASES_ATOM = `https://github.com/${GITHUB_REPO}/releases.atom`;
 const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
+const DEFAULT_RELEASE_ASSETS = [
+  "Pi-MCP.exe",
+  "Pi-MCP-Linux-x86_64.AppImage",
+  "Pi-MCP-Linux-amd64.deb",
+];
+
+function decodeXmlTag(raw: string): string {
+  return raw
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+export function buildStandardReleaseAssets(tag: string): GithubAsset[] {
+  const encodedTag = encodeURIComponent(tag);
+  return DEFAULT_RELEASE_ASSETS.map((name) => ({
+    name,
+    browser_download_url: `https://github.com/${GITHUB_REPO}/releases/download/${encodedTag}/${name}`,
+    size: 0,
+  }));
+}
+
+export function parseReleasesAtom(xml: string): GithubRelease[] {
+  const entries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) ?? [];
+  const out: GithubRelease[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    let tag = "";
+    let htmlUrl = "";
+    const linkMatch = entry.match(/<link[^>]+href=["']([^"']*\/releases\/tag\/([^"'?#]+))["']/i);
+    if (linkMatch) {
+      htmlUrl = decodeXmlTag(linkMatch[1]);
+      tag = decodeURIComponent(decodeXmlTag(linkMatch[2])).trim();
+    } else {
+      const idMatch = entry.match(/<id>[^<]*\/([^\/<\s]+)<\/id>/i);
+      if (idMatch) {
+        tag = decodeXmlTag(idMatch[1]).trim();
+        htmlUrl = `https://github.com/${GITHUB_REPO}/releases/tag/${encodeURIComponent(tag)}`;
+      }
+    }
+    if (!tag || seen.has(tag) || !parseSemver(tag)) continue;
+    seen.add(tag);
+    const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    out.push({
+      tag_name: tag,
+      name: titleMatch ? decodeXmlTag(titleMatch[1]).trim() : tag,
+      html_url: htmlUrl,
+      prerelease: isPrereleaseTag(tag),
+      draft: false,
+      assets: buildStandardReleaseAssets(tag),
+    });
+  }
+  return out;
+}
 
 export interface GithubAsset {
   name: string;
@@ -196,19 +253,53 @@ export async function checkUpstreamUpdate(
   installMode: InstallMode = "dev-local",
 ): Promise<UpdateState> {
   const base = makeInitialUpdateState(currentVersion, channel, installMode);
+  const headers = { "User-Agent": `Pi-MCP-Mediator/${base.currentVersion}` };
+
+  // Primary: releases.atom on github.com (no 60 req/hr api.github.com rate limit)
+  try {
+    const atomRes = await fetch(RELEASES_ATOM, {
+      headers: { ...headers, Accept: "application/atom+xml, application/xml, text/xml" },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (atomRes.ok) {
+      const xml = await atomRes.text();
+      const parsed = parseReleasesAtom(xml);
+      if (parsed.length > 0) {
+        return evaluateReleasesForChannel(
+          currentVersion,
+          channel,
+          parsed,
+          process.platform,
+          Boolean(process.env.APPIMAGE),
+          installMode,
+        );
+      }
+    }
+  } catch {
+    // Fall back to REST API below
+  }
+
+  // Fallback: api.github.com REST API
   try {
     const res = await fetch(RELEASES_API, {
       headers: {
+        ...headers,
         Accept: "application/vnd.github+json",
-        "User-Agent": `Pi-MCP-Mediator/${base.currentVersion}`,
       },
       signal: AbortSignal.timeout(12_000),
     });
     if (!res.ok) {
+      const remaining = res.headers.get("x-ratelimit-remaining");
+      const resetEpoch = Number(res.headers.get("x-ratelimit-reset") || "0");
+      let errorMsg = `GitHub returned HTTP ${res.status}.`;
+      if ((res.status === 403 || res.status === 429) && remaining === "0" && resetEpoch > 0) {
+        const resetTime = new Date(resetEpoch * 1000).toTimeString().slice(0, 5);
+        errorMsg = `GitHub API rate limit reached (resets at ${resetTime}).`;
+      }
       return {
         ...base,
         status: "error",
-        error: `GitHub API returned HTTP ${res.status}.`,
+        error: errorMsg,
         checkedAt: Date.now(),
       };
     }

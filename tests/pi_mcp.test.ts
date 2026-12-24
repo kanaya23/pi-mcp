@@ -16,6 +16,7 @@ import {
   detectInstallMode,
   evaluateReleasesForChannel,
   isPrereleaseTag,
+  parseReleasesAtom,
   selectReleaseAsset,
 } from "../src/main/updater";
 import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src/main/security";
@@ -2040,6 +2041,33 @@ test("updater handles semver, cross-channel switching (experimental <-> stable),
   );
   assert.equal(detectInstallMode(true, "linux", { APPIMAGE: "/home/u/Pi-MCP.AppImage" }, "/tmp/mount/app"), "appimage-linux");
   assert.equal(detectInstallMode(true, "linux", {}, "/opt/Pi-MCP/pi-mcp-mediator"), "deb-linux");
+
+  // Atom feed parsing avoids api.github.com 60 req/hr rate limit
+  const sampleAtom = `<?xml version="1.0" encoding="UTF-8"?>
+  <feed xmlns="http://www.w3.org/2005/Atom">
+    <entry>
+      <id>tag:github.com,2008:Repository/1/v2.6.4-experimental</id>
+      <link rel="alternate" type="text/html" href="https://github.com/kanaya23/pi-mcp/releases/tag/v2.6.4-experimental"/>
+      <title>Pi-MCP Mediator v2.6.4-experimental</title>
+    </entry>
+    <entry>
+      <id>tag:github.com,2008:Repository/1/v2.4.0</id>
+      <link rel="alternate" type="text/html" href="https://github.com/kanaya23/pi-mcp/releases/tag/v2.4.0"/>
+      <title>Pi-MCP Mediator v2.4.0</title>
+    </entry>
+  </feed>`;
+  const parsedAtom = parseReleasesAtom(sampleAtom);
+  assert.equal(parsedAtom.length, 2);
+  assert.equal(parsedAtom[0].tag_name, "v2.6.4-experimental");
+  assert.equal(parsedAtom[0].prerelease, true);
+  assert.equal(parsedAtom[1].tag_name, "v2.4.0");
+  assert.equal(parsedAtom[1].prerelease, false);
+  const atomEval = evaluateReleasesForChannel("2.6.3-experimental", "experimental", parsedAtom, "win32", false, "portable-win");
+  assert.equal(atomEval.status, "available");
+  assert.equal(
+    atomEval.assetUrl,
+    "https://github.com/kanaya23/pi-mcp/releases/download/v2.6.4-experimental/Pi-MCP.exe",
+  );
 });
 
 test("ephemeral /shot one-time image hosting: HEAD safe, attachment download, burn on first GET, and Controller->Node proxy URL", async () => {
