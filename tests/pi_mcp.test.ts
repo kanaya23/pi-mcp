@@ -2041,3 +2041,130 @@ test("updater handles semver, cross-channel switching (experimental <-> stable),
   assert.equal(detectInstallMode(true, "linux", { APPIMAGE: "/home/u/Pi-MCP.AppImage" }, "/tmp/mount/app"), "appimage-linux");
   assert.equal(detectInstallMode(true, "linux", {}, "/opt/Pi-MCP/pi-mcp-mediator"), "deb-linux");
 });
+
+test("ephemeral /shot one-time image hosting: HEAD safe, attachment download, burn on first GET, and Controller->Node proxy URL", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-shot-"));
+  const wsDir = path.join(tmpRoot, "ws");
+  fs.mkdirSync(wsDir, { recursive: true });
+  const samplePng = makeMinimalPng(8, 8);
+  fs.writeFileSync(path.join(wsDir, "sample.png"), samplePng);
+
+  const ctrlCfg = new Config(
+    {
+      port: 0,
+      rootDir: wsDir,
+      dataDir: path.join(tmpRoot, "ctrl-data"),
+      role: "controller",
+      publicUrl: "https://ctrl.example.ts.net",
+      securityMode: "turbo",
+    },
+    false,
+  );
+  const nodeCfg = new Config(
+    {
+      port: 0,
+      rootDir: wsDir,
+      dataDir: path.join(tmpRoot, "node-data"),
+      role: "node",
+      publicUrl: "http://192.168.1.50:3847",
+      securityMode: "turbo",
+    },
+    false,
+  );
+
+  const ctrlServer = new PiMCPServer({
+    config: ctrlCfg,
+    skills: new SkillRegistry({ workspaceRoot: wsDir, includeGlobalAgentsSkills: false }),
+    approvals: new ApprovalManager(),
+  });
+  const nodeServer = new PiMCPServer({
+    config: nodeCfg,
+    skills: new SkillRegistry({ workspaceRoot: wsDir, includeGlobalAgentsSkills: false }),
+    approvals: new ApprovalManager(),
+  });
+
+  try {
+    const ctrlPort = await ctrlServer.start();
+    const nodePort = await nodeServer.start();
+
+    // 1. Local image read injects Controller publicUrl one-time link while keeping image block
+    await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", { name: "establish", arguments: {} });
+    const localRead = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", {
+      name: "read",
+      arguments: { path: "sample.png" },
+    });
+    assert.equal(localRead.status, 200);
+    const localContent = (localRead.json.result as { content: Array<Record<string, unknown>> }).content;
+    assert.ok(localContent.some((c) => c.type === "image"));
+    const localText = String(localContent.find((c) => c.type === "text")?.text || "");
+    const localMatch = localText.match(/https:\/\/ctrl\.example\.ts\.net(\/shot\/[A-Za-z0-9_-]+\.(?:png|jpg|jpeg|webp))/);
+    assert.ok(localMatch, `Expected one-time /shot URL in: ${localText}`);
+    const shotPath = localMatch[1];
+
+    // HEAD does NOT consume the token
+    const headRes = await httpReq(ctrlPort, "HEAD", shotPath);
+    assert.equal(headRes.status, 200);
+    assert.match(String(headRes.headers["content-disposition"] || ""), /^attachment;/i);
+    assert.match(String(headRes.headers["cache-control"] || ""), /no-store/i);
+    assert.equal(headRes.headers["x-content-type-options"], "nosniff");
+
+    // First GET returns exact bytes as attachment and burns immediately
+    const get1 = await httpReq(ctrlPort, "GET", shotPath);
+    assert.equal(get1.status, 200);
+    assert.match(String(get1.headers["content-disposition"] || ""), /^attachment;/i);
+    assert.ok(get1.body.length > 0);
+    assert.match(String(get1.headers["content-type"] || ""), /^image\//);
+
+    // Second GET returns 404 (deleted on first completed download)
+    const get2 = await httpReq(ctrlPort, "GET", shotPath);
+    assert.equal(get2.status, 404);
+
+    // ?inline=1 serves Content-Disposition: inline
+    const inlineShot = ctrlServer.registerEphemeralShot(samplePng, "image/png");
+    const inlineRes = await httpReq(ctrlPort, "GET", `${inlineShot.path}?inline=1`);
+    assert.equal(inlineRes.status, 200);
+    assert.match(String(inlineRes.headers["content-disposition"] || ""), /^inline;/i);
+    assert.deepEqual(inlineRes.body, samplePng);
+
+    // Expired shot returns 404
+    const expiredShot = ctrlServer.registerEphemeralShot(samplePng, "image/png", -1);
+    const expiredRes = await httpReq(ctrlPort, "GET", expiredShot.path);
+    assert.equal(expiredRes.status, 404);
+
+    // 2. Controller -> Node proxy replaces Node's private LAN hop with Controller's publicUrl
+    const share = nodeServer.issueEphemeralShareToken(60_000);
+    const pairCode = encodePairingPayload({
+      v: 1,
+      url: `http://127.0.0.1:${nodePort}`,
+      token: share.token,
+      name: "Remote-VM",
+      os: "linux",
+      transport: "lan",
+      deviceId: nodeCfg.deviceId,
+      expiresAt: share.expiresAt,
+    });
+    const claimed = await ctrlServer.claimPairingCode(pairCode);
+    ctrlCfg.setActiveDeviceId(claimed.device.id);
+    await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", { name: "establish", arguments: {} });
+    const proxiedRead = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", {
+      name: "read",
+      arguments: { path: "sample.png" },
+    });
+    assert.equal(proxiedRead.status, 200);
+    const proxiedContent = (proxiedRead.json.result as { content: Array<Record<string, unknown>> }).content;
+    const proxiedText = String(proxiedContent.find((c) => c.type === "text")?.text || "");
+    assert.ok(!proxiedText.includes("192.168.1.50"), `Node LAN URL must not leak: ${proxiedText}`);
+    const proxiedMatch = proxiedText.match(/https:\/\/ctrl\.example\.ts\.net(\/shot\/[A-Za-z0-9_-]+\.(?:png|jpg|jpeg|webp))/);
+    assert.ok(proxiedMatch, `Expected Controller publicUrl /shot link in: ${proxiedText}`);
+
+    const proxiedDownload = await httpReq(ctrlPort, "GET", proxiedMatch[1]);
+    assert.equal(proxiedDownload.status, 200);
+    assert.ok(proxiedDownload.body.length > 0);
+    const proxiedSecond = await httpReq(ctrlPort, "GET", proxiedMatch[1]);
+    assert.equal(proxiedSecond.status, 404);
+  } finally {
+    await ctrlServer.stop();
+    await nodeServer.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

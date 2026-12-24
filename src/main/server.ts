@@ -15,6 +15,28 @@ import { PiToolset, type ToolResult } from "./tools";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_VERSION = getPackageVersion();
+const EPHEMERAL_SHOT_TTL_MS = 5 * 60 * 1000;
+const MAX_EPHEMERAL_SHOTS = 16;
+const MAX_EPHEMERAL_SHOT_BYTES = 32 * 1024 * 1024;
+const SHOT_ROUTE_RE = /^\/shot\/([A-Za-z0-9_-]{20,64})\.(png|jpg|jpeg|webp|gif|bmp)$/i;
+
+interface EphemeralShot {
+  data: Buffer;
+  mimeType: string;
+  ext: string;
+  filename: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+function mimeToExt(mimeType: string): string {
+  const m = mimeType.toLowerCase();
+  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+  if (m.includes("webp")) return "webp";
+  if (m.includes("gif")) return "gif";
+  if (m.includes("bmp")) return "bmp";
+  return "png";
+}
 
 function tsNow(): string {
   const d = new Date();
@@ -79,6 +101,7 @@ export class PiMCPServer {
   private readonly sessionCreatedFiles = new Set<string>();
   private readonly activities: ActivityEntry[] = [];
   private readonly pairCookies = new Set<string>();
+  private readonly ephemeralShots = new Map<string, EphemeralShot>();
   private readonly httpServer: http.Server;
   private readonly remoteListeners = new Map<
     "tailscale" | "lan",
@@ -153,6 +176,7 @@ export class PiMCPServer {
     this.toolset.killAllTasks();
     this.approvals.cancelAll("Pi-MCP Mediator stopped.");
     this.sseStreams.clear();
+    this.ephemeralShots.clear();
     this.revokeEphemeralShareToken();
     const stopRemote = this.stopRemoteListener();
     const stopMain = new Promise<void>((resolve) => {
@@ -339,6 +363,132 @@ export class PiMCPServer {
     }
   }
 
+  private _pruneExpiredShots(): void {
+    const now = Date.now();
+    for (const [tok, shot] of Array.from(this.ephemeralShots.entries())) {
+      if (now > shot.expiresAt) {
+        this.ephemeralShots.delete(tok);
+      }
+    }
+  }
+
+  public registerEphemeralShot(
+    data: Buffer,
+    mimeType: string,
+    ttlMs = EPHEMERAL_SHOT_TTL_MS,
+  ): { token: string; filename: string; path: string; url: string; expiresAt: number } {
+    this._pruneExpiredShots();
+    let totalBytes = 0;
+    for (const s of this.ephemeralShots.values()) {
+      totalBytes += s.data.length;
+    }
+    const oldestFirst = Array.from(this.ephemeralShots.entries()).sort(
+      (a, b) => a[1].createdAt - b[1].createdAt,
+    );
+    for (const [tok, shot] of oldestFirst) {
+      if (
+        this.ephemeralShots.size < MAX_EPHEMERAL_SHOTS &&
+        totalBytes + data.length <= MAX_EPHEMERAL_SHOT_BYTES
+      ) {
+        break;
+      }
+      this.ephemeralShots.delete(tok);
+      totalBytes -= shot.data.length;
+    }
+
+    const token = crypto.randomBytes(24).toString("base64url");
+    const ext = mimeToExt(mimeType);
+    const filename = `pi-shot-${token.slice(0, 8)}.${ext}`;
+    const now = Date.now();
+    const expiresAt = now + ttlMs;
+    this.ephemeralShots.set(token, {
+      data,
+      mimeType,
+      ext,
+      filename,
+      createdAt: now,
+      expiresAt,
+    });
+    const relPath = `/shot/${token}.${ext}`;
+    const base = this.config.publicUrl.replace(/\/+$/, "");
+    const url = base ? `${base}${relPath}` : "";
+    return { token, filename, path: relPath, url, expiresAt };
+  }
+
+  private _attachEphemeralShotUrls(result: Record<string, unknown>, isProxiedHop: boolean): void {
+    if (isProxiedHop || !this.config.publicUrl || result.isError) return;
+    if (!Array.isArray(result.content)) return;
+    const content = result.content as Array<Record<string, unknown>>;
+    const links: string[] = [];
+    for (const blk of content) {
+      if (blk && blk.type === "image" && typeof blk.data === "string" && blk.data.length > 0) {
+        try {
+          const buf = Buffer.from(blk.data, "base64");
+          if (buf.length === 0) continue;
+          const mime = typeof blk.mimeType === "string" && blk.mimeType ? blk.mimeType : "image/png";
+          const shot = this.registerEphemeralShot(buf, mime);
+          if (shot.url) {
+            links.push(shot.url);
+          }
+        } catch {
+          // ignore malformed image payloads
+        }
+      }
+    }
+    if (links.length === 0) return;
+    const mins = Math.max(1, Math.round(EPHEMERAL_SHOT_TTL_MS / 60_000));
+    const note =
+      links.length === 1
+        ? `One-time download URL (auto-deleted on first download, expires in ${mins}m): ${links[0]}`
+        : `One-time download URLs (each auto-deleted on first download, expires in ${mins}m):\n${links.join("\n")}`;
+    const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
+    if (firstText) {
+      firstText.text = `${String(firstText.text)}\n${note}`;
+    } else {
+      content.unshift({ type: "text", text: note });
+    }
+  }
+
+  private _serveEphemeralShot(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    token: string,
+    inline: boolean,
+    consumeOnFinish: boolean,
+  ): void {
+    this._pruneExpiredShots();
+    const shot = this.ephemeralShots.get(token);
+    if (!shot) {
+      this._sendJson(req, res, 404, {
+        error: "not_found",
+        message: "Screenshot expired or already downloaded.",
+      });
+      return;
+    }
+    const headers: Record<string, string> = {
+      ...this._corsHeaders(req),
+      "Content-Type": shot.mimeType,
+      "Content-Length": String(shot.data.length),
+      "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${shot.filename}"`,
+      "Cache-Control": "no-store, private",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    };
+    if (consumeOnFinish) {
+      res.once("finish", () => {
+        if (res.writableFinished && res.statusCode === 200) {
+          this.ephemeralShots.delete(token);
+        }
+      });
+    }
+    try {
+      res.writeHead(200, headers);
+      res.end(req.method === "HEAD" ? undefined : shot.data);
+    } catch {
+      // ignore socket close; leave shot intact if aborted before completion
+    }
+  }
+
   private _publicOrigin(req: http.IncomingMessage): string {
     if (this.config.publicUrl) {
       return this.config.publicUrl.replace(/\/+$/, "");
@@ -474,6 +624,12 @@ export class PiMCPServer {
     }
 
     if (req.method === "HEAD") {
+      const shotHead = pathname.match(SHOT_ROUTE_RE);
+      if (shotHead) {
+        const inline = parsed.searchParams.get("inline") === "1";
+        this._serveEphemeralShot(req, res, shotHead[1], inline, false);
+        return;
+      }
       if (pathname === "/mcp") {
         if (!(await this._requireAuth(req, res, listenerMode))) return;
         this._sendBytes(req, res, 200, Buffer.alloc(0), "application/json");
@@ -484,6 +640,13 @@ export class PiMCPServer {
     }
 
     if (req.method === "GET") {
+      const shotGet = pathname.match(SHOT_ROUTE_RE);
+      if (shotGet) {
+        const inline = parsed.searchParams.get("inline") === "1";
+        this._serveEphemeralShot(req, res, shotGet[1], inline, true);
+        return;
+      }
+
       if (pathname === "/" || pathname === "/health") {
         this._sendJson(req, res, 200, {
           name: "pi-mcp",
@@ -910,8 +1073,11 @@ export class PiMCPServer {
             headers,
           };
         }
+        const resObj = forwarded.body?.result as Record<string, unknown> | undefined;
+        if (isToolCall && resObj) {
+          this._attachEphemeralShotUrls(resObj, isProxiedHop);
+        }
         if (isToolCall) {
-          const resObj = forwarded.body?.result as Record<string, unknown> | undefined;
           const isErr = Boolean(resObj?.isError || forwarded.body?.error);
           let detail = "";
           if (forwarded.body?.error && typeof forwarded.body.error === "object") {
@@ -1058,6 +1224,8 @@ export class PiMCPServer {
       if (toolName === "establish" && !result.isError) {
         this.sessionEstablished = true;
       }
+
+      this._attachEphemeralShotUrls(result as unknown as Record<string, unknown>, isProxiedHop);
 
       return {
         response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result },

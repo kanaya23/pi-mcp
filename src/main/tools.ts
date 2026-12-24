@@ -925,7 +925,7 @@ export class PiToolset {
       {
         name: "screenshot",
         description:
-          "Capture a screenshot of the desktop screen and return it as an image. Optionally saves a copy to a file path.",
+          "Capture a screenshot of the desktop screen and return it as an image (plus a one-time self-destructing HTTPS download URL when a public tunnel is live, for text-only MCP clients). Optionally saves a copy to a file path.",
         annotations: {
           title: "Capture Screenshot",
           readOnlyHint: true,
