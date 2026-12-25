@@ -2241,3 +2241,142 @@ test("formatTranscriptMarkdown renders chronological entries with metadata and e
   assert.match(md, /42ms/);
   assert.match(md, /exit_code=0/);
 });
+
+test("video read streams one-time /shot URL without base64, preserves source file, supports parallel and Controller->Node proxy", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-video-"));
+  const wsDir = path.join(tmpRoot, "ws");
+  fs.mkdirSync(wsDir, { recursive: true });
+  const fakeMp4 = Buffer.concat([Buffer.from("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"), Buffer.alloc(64 * 1024, 0xab)]);
+  const videoPath = path.join(wsDir, "clip.mp4");
+  fs.writeFileSync(videoPath, fakeMp4);
+
+  const ctrlCfg = new Config(
+    {
+      port: 0,
+      rootDir: wsDir,
+      dataDir: path.join(tmpRoot, "ctrl-data"),
+      role: "controller",
+      publicUrl: "https://ctrl.example.ts.net",
+      securityMode: "turbo",
+    },
+    false,
+  );
+  const nodeCfg = new Config(
+    {
+      port: 0,
+      rootDir: wsDir,
+      dataDir: path.join(tmpRoot, "node-data"),
+      role: "node",
+      securityMode: "turbo",
+    },
+    false,
+  );
+
+  const ctrlServer = new PiMCPServer({
+    config: ctrlCfg,
+    skills: new SkillRegistry({ workspaceRoot: wsDir, includeGlobalAgentsSkills: false }),
+    approvals: new ApprovalManager(),
+  });
+  const nodeServer = new PiMCPServer({
+    config: nodeCfg,
+    skills: new SkillRegistry({ workspaceRoot: wsDir, includeGlobalAgentsSkills: false }),
+    approvals: new ApprovalManager(),
+  });
+
+  try {
+    const ctrlPort = await ctrlServer.start();
+    const nodePort = await nodeServer.start();
+
+    // 1. Local video read streams from disk with no base64 or internal keys leaked
+    await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", { name: "establish", arguments: {} });
+    const toolsList = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/list", {});
+    const readTool = (toolsList.json.result as { tools: Array<{ name: string; description: string }> }).tools.find(
+      (t) => t.name === "read",
+    );
+    assert.match(readTool?.description || "", /\.mp4/);
+
+    const localVid = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", {
+      name: "read",
+      arguments: { path: "clip.mp4" },
+    });
+    assert.equal(localVid.status, 200);
+    const localRes = localVid.json.result as Record<string, unknown>;
+    assert.equal("_mediaFiles" in localRes, false);
+    assert.equal("_piNodeMedia" in localRes, false);
+    const localContent = localRes.content as Array<Record<string, unknown>>;
+    assert.equal(localContent.some((c) => c.type === "image"), false);
+    const localText = String(localContent[0]?.text || "");
+    const localMatch = localText.match(/https:\/\/ctrl\.example\.ts\.net(\/shot\/[A-Za-z0-9_-]+\.mp4)/);
+    assert.ok(localMatch, `Expected one-time video URL in: ${localText}`);
+
+    // HEAD does NOT consume the token
+    const headRes = await httpReq(ctrlPort, "HEAD", localMatch[1]);
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers["content-type"], "video/mp4");
+    assert.equal(Number(headRes.headers["content-length"]), fakeMp4.length);
+    assert.match(String(headRes.headers["content-disposition"] || ""), /^attachment;/i);
+
+    // First GET streams exact bytes and burns link, while preserving original clip.mp4
+    const get1 = await httpReq(ctrlPort, "GET", localMatch[1]);
+    assert.equal(get1.status, 200);
+    assert.deepEqual(get1.body, fakeMp4);
+    assert.equal(fs.existsSync(videoPath), true, "Source video must NOT be deleted");
+    const get2 = await httpReq(ctrlPort, "GET", localMatch[1]);
+    assert.equal(get2.status, 404);
+
+    // ?inline=1 serves inline for browser preview
+    const inlineReg = ctrlServer.registerEphemeralFile(videoPath, "video/mp4", fakeMp4.length, { deleteFileOnRemove: false });
+    const inlineRes = await httpReq(ctrlPort, "GET", `${inlineReg.path}?inline=1`);
+    assert.equal(inlineRes.status, 200);
+    assert.match(String(inlineRes.headers["content-disposition"] || ""), /^inline;/i);
+    assert.deepEqual(inlineRes.body, fakeMp4);
+
+    // 2. Parallel batch propagates video URL cleanly
+    const parRes = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", {
+      name: "parallel",
+      arguments: { calls: [{ name: "read", arguments: { path: "clip.mp4" } }] },
+    });
+    assert.equal(parRes.status, 200);
+    const parText = String((parRes.json.result as { content: Array<{ text: string }> }).content[0].text);
+    const parMatch = parText.match(/https:\/\/ctrl\.example\.ts\.net(\/shot\/[A-Za-z0-9_-]+\.mp4)/);
+    assert.ok(parMatch, `Expected parallel video URL in: ${parText}`);
+    assert.equal((await httpReq(ctrlPort, "GET", parMatch[1])).status, 200);
+
+    // 3. Controller -> Node proxied video read stages temp file under Controller publicUrl and deletes temp file on first download
+    const share = nodeServer.issueEphemeralShareToken(60_000);
+    const pairCode = encodePairingPayload({
+      v: 1,
+      url: `http://127.0.0.1:${nodePort}`,
+      token: share.token,
+      name: "Video-VM",
+      os: "linux",
+      transport: "lan",
+      deviceId: nodeCfg.deviceId,
+      expiresAt: share.expiresAt,
+    });
+    const claimed = await ctrlServer.claimPairingCode(pairCode);
+    ctrlCfg.setActiveDeviceId(claimed.device.id);
+    await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", { name: "establish", arguments: {} });
+    const proxied = await rpc(ctrlPort, ctrlCfg.bearerToken, "tools/call", {
+      name: "read",
+      arguments: { path: "clip.mp4" },
+    });
+    assert.equal(proxied.status, 200);
+    const proxiedRes = proxied.json.result as Record<string, unknown>;
+    assert.equal("_mediaFiles" in proxiedRes, false);
+    assert.equal("_piNodeMedia" in proxiedRes, false);
+    const proxiedText = String((proxiedRes.content as Array<{ text: string }>)[0].text);
+    const proxiedMatch = proxiedText.match(/https:\/\/ctrl\.example\.ts\.net(\/shot\/[A-Za-z0-9_-]+\.mp4)/);
+    assert.ok(proxiedMatch, `Expected Controller publicUrl video link in: ${proxiedText}`);
+
+    const dl1 = await httpReq(ctrlPort, "GET", proxiedMatch[1]);
+    assert.equal(dl1.status, 200);
+    assert.deepEqual(dl1.body, fakeMp4);
+    assert.equal((await httpReq(ctrlPort, "GET", proxiedMatch[1])).status, 404);
+    assert.equal(fs.existsSync(videoPath), true, "Node source video must remain intact");
+  } finally {
+    await ctrlServer.stop();
+    await nodeServer.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

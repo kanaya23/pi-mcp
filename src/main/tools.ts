@@ -17,6 +17,24 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
   ".bmp": "image/bmp",
 };
 
+const VIDEO_MIME_TYPES: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".m4v": "video/x-m4v",
+};
+
+const MAX_VIDEO_READ_BYTES = 500 * 1024 * 1024;
+
+function formatMediaSize(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
 const DEFAULT_SKIP_DIRS = new Set([
   ".git",
   ".hg",
@@ -37,12 +55,20 @@ const MAX_TEXT_READ_BYTES = 2 * 1024 * 1024;
 const MAX_GREP_FILE_BYTES = 1 * 1024 * 1024;
 const BINARY_SNIFF_BYTES = 8192;
 
+export interface MediaFileRef {
+  filePath: string;
+  mimeType: string;
+  size: number;
+}
+
 export interface ToolResult {
   isError?: boolean;
   content: Array<
     | { type: "text"; text: string }
     | { type: "image"; data: string; mimeType: string }
   >;
+  /** Internal only: stripped by PiMCPServer before returning JSON-RPC. */
+  _mediaFiles?: MediaFileRef[];
 }
 
 export interface ToolContext {
@@ -813,7 +839,7 @@ export class PiToolset {
       {
         name: "read",
         description:
-          "Read a file or list a directory. For text files, returns numbered lines (supports offset/limit). For image files (.png, .jpg, .jpeg, .webp, .gif, .bmp), returns the image directly (plus a one-time self-destructing HTTPS download URL when a public tunnel is live, for text-only MCP clients).",
+          "Read a file or list a directory. For text files, returns numbered lines (supports offset/limit). For image files (.png, .jpg, .jpeg, .webp, .gif, .bmp), returns the image directly (plus a one-time self-destructing HTTPS download URL when a public tunnel is live). For video files (.mp4, .webm, .mov, .mkv, .avi, .m4v), streams a one-time self-destructing HTTPS download URL without base64 bloat.",
         annotations: {
           title: "Read File or Directory",
           readOnlyHint: true,
@@ -1332,6 +1358,30 @@ export class PiToolset {
             mimeType: resized.mimeType,
           },
         ],
+      };
+    }
+
+    const videoMime = VIDEO_MIME_TYPES[ext];
+    if (videoMime) {
+      if (stat.size > MAX_VIDEO_READ_BYTES) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Video file too large to host (${formatMediaSize(stat.size)} > ${formatMediaSize(MAX_VIDEO_READ_BYTES)} limit): ${target}`,
+            },
+          ],
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Video file: ${target} (${formatMediaSize(stat.size)}, ${videoMime})`,
+          },
+        ],
+        _mediaFiles: [{ filePath: target, mimeType: videoMime, size: stat.size }],
       };
     }
 

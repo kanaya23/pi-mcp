@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import type { ActivityEntry, ActivityOutcome } from "../shared/types";
@@ -11,22 +13,35 @@ import { OAuthStore } from "./oauth";
 import { ApprovalManager, evaluateToolCall } from "./security";
 import { SkillRegistry } from "./skills";
 import { TailscaleManager, type TailscaleWhoisInfo } from "./tailscale";
-import { PiToolset, type ToolResult } from "./tools";
+import { PiToolset, type MediaFileRef, type ToolResult } from "./tools";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_VERSION = getPackageVersion();
 const EPHEMERAL_SHOT_TTL_MS = 5 * 60 * 1000;
+const EPHEMERAL_VIDEO_TTL_MS = 10 * 60 * 1000;
 const MAX_EPHEMERAL_SHOTS = 16;
 const MAX_EPHEMERAL_SHOT_BYTES = 32 * 1024 * 1024;
-const SHOT_ROUTE_RE = /^\/shot\/([A-Za-z0-9_-]{20,64})\.(png|jpg|jpeg|webp|gif|bmp)$/i;
+const MAX_EPHEMERAL_FILE_ITEMS = 8;
+const MAX_EPHEMERAL_FILE_BYTES = 500 * 1024 * 1024;
+const SHOT_ROUTE_RE =
+  /^\/shot\/([A-Za-z0-9_-]{20,64})\.(png|jpg|jpeg|webp|gif|bmp|mp4|webm|mov|mkv|avi|m4v)$/i;
 
 interface EphemeralShot {
-  data: Buffer;
+  data?: Buffer;
+  filePath?: string;
+  size: number;
+  deleteFileOnRemove?: boolean;
   mimeType: string;
   ext: string;
   filename: string;
   createdAt: number;
   expiresAt: number;
+}
+
+interface NodeMediaRef {
+  path: string;
+  mimeType: string;
+  size: number;
 }
 
 function mimeToExt(mimeType: string): string {
@@ -35,7 +50,73 @@ function mimeToExt(mimeType: string): string {
   if (m.includes("webp")) return "webp";
   if (m.includes("gif")) return "gif";
   if (m.includes("bmp")) return "bmp";
+  if (m.includes("mp4")) return "mp4";
+  if (m.includes("webm")) return "webm";
+  if (m.includes("quicktime")) return "mov";
+  if (m.includes("matroska")) return "mkv";
+  if (m.includes("msvideo")) return "avi";
+  if (m.includes("m4v")) return "m4v";
   return "png";
+}
+
+function downloadRemoteToTempFile(urlStr: string, ext: string, maxBytes: number): Promise<{ filePath: string; size: number }> {
+  return new Promise((resolve, reject) => {
+    let urlObj: URL;
+    try {
+      urlObj = new URL(urlStr);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const dir = path.join(os.tmpdir(), "pi-mcp-media");
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpFile = path.join(dir, `${crypto.randomBytes(12).toString("hex")}.${ext}`);
+    const out = fs.createWriteStream(tmpFile);
+    let total = 0;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      out.destroy();
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore cleanup error
+      }
+      reject(err);
+    };
+    const client = urlObj.protocol === "https:" ? https : http;
+    const req = client.get(urlObj, { timeout: 120_000 }, (res) => {
+      if ((res.statusCode ?? 0) !== 200) {
+        res.resume();
+        fail(new Error(`Node returned HTTP ${res.statusCode} for media stream.`));
+        return;
+      }
+      res.on("data", (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          req.destroy();
+          fail(new Error("Remote video exceeded max allowed size."));
+          return;
+        }
+        out.write(chunk);
+      });
+      res.on("end", () => {
+        out.end(() => {
+          if (settled) return;
+          settled = true;
+          resolve({ filePath: tmpFile, size: total });
+        });
+      });
+      res.on("error", (err) => fail(err));
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      fail(new Error("Timed out streaming remote video from Node."));
+    });
+    req.on("error", (err) => fail(err));
+    out.on("error", (err) => fail(err));
+  });
 }
 
 function tsNow(): string {
@@ -226,7 +307,9 @@ export class PiMCPServer {
     this.toolset.killAllTasks();
     this.approvals.cancelAll("Pi-MCP Mediator stopped.");
     this.sseStreams.clear();
-    this.ephemeralShots.clear();
+    for (const tok of Array.from(this.ephemeralShots.keys())) {
+      this._deleteEphemeralShot(tok);
+    }
     this.revokeEphemeralShareToken();
     const stopRemote = this.stopRemoteListener();
     const stopMain = new Promise<void>((resolve) => {
@@ -413,11 +496,24 @@ export class PiMCPServer {
     }
   }
 
+  private _deleteEphemeralShot(token: string): void {
+    const shot = this.ephemeralShots.get(token);
+    if (!shot) return;
+    this.ephemeralShots.delete(token);
+    if (shot.deleteFileOnRemove && shot.filePath) {
+      try {
+        if (fs.existsSync(shot.filePath)) fs.unlinkSync(shot.filePath);
+      } catch {
+        // ignore temp cleanup failure
+      }
+    }
+  }
+
   private _pruneExpiredShots(): void {
     const now = Date.now();
     for (const [tok, shot] of Array.from(this.ephemeralShots.entries())) {
       if (now > shot.expiresAt) {
-        this.ephemeralShots.delete(tok);
+        this._deleteEphemeralShot(tok);
       }
     }
   }
@@ -428,22 +524,24 @@ export class PiMCPServer {
     ttlMs = EPHEMERAL_SHOT_TTL_MS,
   ): { token: string; filename: string; path: string; url: string; expiresAt: number } {
     this._pruneExpiredShots();
+    let memCount = 0;
     let totalBytes = 0;
-    for (const s of this.ephemeralShots.values()) {
-      totalBytes += s.data.length;
+    const memOldestFirst: Array<[string, EphemeralShot]> = [];
+    for (const [tok, s] of this.ephemeralShots.entries()) {
+      if (s.data) {
+        memCount += 1;
+        totalBytes += s.size;
+        memOldestFirst.push([tok, s]);
+      }
     }
-    const oldestFirst = Array.from(this.ephemeralShots.entries()).sort(
-      (a, b) => a[1].createdAt - b[1].createdAt,
-    );
-    for (const [tok, shot] of oldestFirst) {
-      if (
-        this.ephemeralShots.size < MAX_EPHEMERAL_SHOTS &&
-        totalBytes + data.length <= MAX_EPHEMERAL_SHOT_BYTES
-      ) {
+    memOldestFirst.sort((a, b) => a[1].createdAt - b[1].createdAt);
+    for (const [tok, shot] of memOldestFirst) {
+      if (memCount < MAX_EPHEMERAL_SHOTS && totalBytes + data.length <= MAX_EPHEMERAL_SHOT_BYTES) {
         break;
       }
-      this.ephemeralShots.delete(tok);
-      totalBytes -= shot.data.length;
+      this._deleteEphemeralShot(tok);
+      memCount -= 1;
+      totalBytes -= shot.size;
     }
 
     const token = crypto.randomBytes(24).toString("base64url");
@@ -453,6 +551,7 @@ export class PiMCPServer {
     const expiresAt = now + ttlMs;
     this.ephemeralShots.set(token, {
       data,
+      size: data.length,
       mimeType,
       ext,
       filename,
@@ -463,6 +562,63 @@ export class PiMCPServer {
     const base = this.config.publicUrl.replace(/\/+$/, "");
     const url = base ? `${base}${relPath}` : "";
     return { token, filename, path: relPath, url, expiresAt };
+  }
+
+  public registerEphemeralFile(
+    filePath: string,
+    mimeType: string,
+    size: number,
+    opts: { ttlMs?: number; deleteFileOnRemove?: boolean } = {},
+  ): { token: string; filename: string; path: string; url: string; expiresAt: number } {
+    this._pruneExpiredShots();
+    const fileOldestFirst = Array.from(this.ephemeralShots.entries())
+      .filter(([, s]) => Boolean(s.filePath))
+      .sort((a, b) => a[1].createdAt - b[1].createdAt);
+    let fileCount = fileOldestFirst.length;
+    for (const [tok] of fileOldestFirst) {
+      if (fileCount < MAX_EPHEMERAL_FILE_ITEMS) break;
+      this._deleteEphemeralShot(tok);
+      fileCount -= 1;
+    }
+
+    const token = crypto.randomBytes(24).toString("base64url");
+    const ext = mimeToExt(mimeType);
+    const filename = `pi-media-${token.slice(0, 8)}.${ext}`;
+    const now = Date.now();
+    const ttlMs = opts.ttlMs ?? EPHEMERAL_VIDEO_TTL_MS;
+    const expiresAt = now + ttlMs;
+    this.ephemeralShots.set(token, {
+      filePath,
+      size,
+      deleteFileOnRemove: Boolean(opts.deleteFileOnRemove),
+      mimeType,
+      ext,
+      filename,
+      createdAt: now,
+      expiresAt,
+    });
+    const relPath = `/shot/${token}.${ext}`;
+    const base = this.config.publicUrl.replace(/\/+$/, "");
+    const url = base ? `${base}${relPath}` : "";
+    return { token, filename, path: relPath, url, expiresAt };
+  }
+
+  private _appendShotLinksToContent(
+    content: Array<Record<string, unknown>>,
+    links: string[],
+    ttlMinutes: number,
+  ): void {
+    if (links.length === 0) return;
+    const note =
+      links.length === 1
+        ? `One-time download URL (auto-deleted on first download, expires in ${ttlMinutes}m): ${links[0]}`
+        : `One-time download URLs (each auto-deleted on first download, expires in ${ttlMinutes}m):\n${links.join("\n")}`;
+    const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
+    if (firstText) {
+      firstText.text = `${String(firstText.text)}\n${note}`;
+    } else {
+      content.unshift({ type: "text", text: note });
+    }
   }
 
   private _attachEphemeralShotUrls(result: Record<string, unknown>, isProxiedHop: boolean): void {
@@ -485,18 +641,88 @@ export class PiMCPServer {
         }
       }
     }
-    if (links.length === 0) return;
-    const mins = Math.max(1, Math.round(EPHEMERAL_SHOT_TTL_MS / 60_000));
-    const note =
-      links.length === 1
-        ? `One-time download URL (auto-deleted on first download, expires in ${mins}m): ${links[0]}`
-        : `One-time download URLs (each auto-deleted on first download, expires in ${mins}m):\n${links.join("\n")}`;
-    const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
-    if (firstText) {
-      firstText.text = `${String(firstText.text)}\n${note}`;
-    } else {
-      content.unshift({ type: "text", text: note });
+    this._appendShotLinksToContent(content, links, Math.max(1, Math.round(EPHEMERAL_SHOT_TTL_MS / 60_000)));
+  }
+
+  private _attachLocalMediaFiles(result: ToolResult, isProxiedHop: boolean): void {
+    const files = result._mediaFiles;
+    delete result._mediaFiles;
+    if (!files || files.length === 0 || result.isError) return;
+
+    const ttlMin = Math.max(1, Math.round(EPHEMERAL_VIDEO_TTL_MS / 60_000));
+    if (isProxiedHop) {
+      const nodeMedia: NodeMediaRef[] = [];
+      for (const f of files) {
+        if (!fs.existsSync(f.filePath)) continue;
+        const reg = this.registerEphemeralFile(f.filePath, f.mimeType, f.size, {
+          deleteFileOnRemove: false,
+        });
+        nodeMedia.push({ path: reg.path, mimeType: f.mimeType, size: f.size });
+      }
+      if (nodeMedia.length > 0) {
+        (result as unknown as Record<string, unknown>)._piNodeMedia = nodeMedia;
+      }
+      return;
     }
+
+    if (!this.config.publicUrl) {
+      const firstText = result.content.find((b) => b.type === "text");
+      if (firstText && firstText.type === "text") {
+        firstText.text += "\nStart a public tunnel to generate a one-time HTTPS download URL for this video.";
+      }
+      return;
+    }
+
+    const links: string[] = [];
+    for (const f of files) {
+      if (!fs.existsSync(f.filePath)) continue;
+      const reg = this.registerEphemeralFile(f.filePath, f.mimeType, f.size, {
+        deleteFileOnRemove: false,
+      });
+      if (reg.url) links.push(reg.url);
+    }
+    this._appendShotLinksToContent(result.content as Array<Record<string, unknown>>, links, ttlMin);
+  }
+
+  private async _attachProxiedNodeMedia(
+    resObj: Record<string, unknown>,
+    nodeBaseUrl: string,
+    isProxiedHop: boolean,
+  ): Promise<void> {
+    const nodeMedia = resObj._piNodeMedia as NodeMediaRef[] | undefined;
+    delete resObj._piNodeMedia;
+    if (isProxiedHop || !Array.isArray(nodeMedia) || nodeMedia.length === 0 || resObj.isError) return;
+    if (!Array.isArray(resObj.content)) return;
+    const content = resObj.content as Array<Record<string, unknown>>;
+
+    if (!this.config.publicUrl) {
+      const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
+      if (firstText) {
+        firstText.text = `${String(firstText.text)}\nStart a public tunnel on the Controller to generate a one-time HTTPS download URL for this remote video.`;
+      }
+      return;
+    }
+
+    const links: string[] = [];
+    const base = nodeBaseUrl.replace(/\/+$/, "");
+    for (const item of nodeMedia) {
+      if (!item?.path || !SHOT_ROUTE_RE.test(item.path)) continue;
+      try {
+        const ext = mimeToExt(item.mimeType || "video/mp4");
+        const fetched = await downloadRemoteToTempFile(`${base}${item.path}`, ext, MAX_EPHEMERAL_FILE_BYTES);
+        const reg = this.registerEphemeralFile(fetched.filePath, item.mimeType || "video/mp4", fetched.size, {
+          deleteFileOnRemove: true,
+        });
+        if (reg.url) links.push(reg.url);
+      } catch (err) {
+        const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
+        const msg = `Could not stage remote video: ${err instanceof Error ? err.message : String(err)}`;
+        if (firstText) {
+          firstText.text = `${String(firstText.text)}\n${msg}`;
+        }
+      }
+    }
+    this._appendShotLinksToContent(content, links, Math.max(1, Math.round(EPHEMERAL_VIDEO_TTL_MS / 60_000)));
   }
 
   private _serveEphemeralShot(
@@ -511,14 +737,23 @@ export class PiMCPServer {
     if (!shot) {
       this._sendJson(req, res, 404, {
         error: "not_found",
-        message: "Screenshot expired or already downloaded.",
+        message: "Media expired or already downloaded.",
       });
       return;
     }
+    if (shot.filePath && !fs.existsSync(shot.filePath)) {
+      this._deleteEphemeralShot(token);
+      this._sendJson(req, res, 404, {
+        error: "not_found",
+        message: "Media file no longer exists on disk.",
+      });
+      return;
+    }
+    const contentLength = shot.data ? shot.data.length : shot.size;
     const headers: Record<string, string> = {
       ...this._corsHeaders(req),
       "Content-Type": shot.mimeType,
-      "Content-Length": String(shot.data.length),
+      "Content-Length": String(contentLength),
       "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${shot.filename}"`,
       "Cache-Control": "no-store, private",
       "X-Content-Type-Options": "nosniff",
@@ -527,15 +762,51 @@ export class PiMCPServer {
     if (consumeOnFinish) {
       res.once("finish", () => {
         if (res.writableFinished && res.statusCode === 200) {
-          this.ephemeralShots.delete(token);
+          this._deleteEphemeralShot(token);
         }
       });
     }
-    try {
-      res.writeHead(200, headers);
-      res.end(req.method === "HEAD" ? undefined : shot.data);
-    } catch {
-      // ignore socket close; leave shot intact if aborted before completion
+    if (req.method === "HEAD") {
+      try {
+        res.writeHead(200, headers);
+        res.end();
+      } catch {
+        // ignore socket close
+      }
+      return;
+    }
+    if (shot.data) {
+      try {
+        res.writeHead(200, headers);
+        res.end(shot.data);
+      } catch {
+        // ignore socket close; leave shot intact if aborted before completion
+      }
+      return;
+    }
+    if (shot.filePath) {
+      const stream = fs.createReadStream(shot.filePath);
+      stream.on("error", () => {
+        if (!res.headersSent) {
+          this._sendJson(req, res, 404, {
+            error: "not_found",
+            message: "Could not read media file.",
+          });
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+      req.on("close", () => {
+        if (!res.writableFinished) {
+          stream.destroy();
+        }
+      });
+      try {
+        res.writeHead(200, headers);
+        stream.pipe(res);
+      } catch {
+        stream.destroy();
+      }
     }
   }
 
@@ -1126,6 +1397,7 @@ export class PiMCPServer {
         const resObj = forwarded.body?.result as Record<string, unknown> | undefined;
         if (isToolCall && resObj) {
           this._attachEphemeralShotUrls(resObj, isProxiedHop);
+          await this._attachProxiedNodeMedia(resObj, targetRec.peer.url, isProxiedHop);
         }
         if (isToolCall) {
           const isErr = Boolean(resObj?.isError || forwarded.body?.error);
@@ -1276,6 +1548,7 @@ export class PiMCPServer {
       }
 
       this._attachEphemeralShotUrls(result as unknown as Record<string, unknown>, isProxiedHop);
+      this._attachLocalMediaFiles(result, isProxiedHop);
 
       return {
         response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result },
@@ -1578,6 +1851,7 @@ export class PiMCPServer {
     const totalMs = Date.now() - startedBatch;
     const anyError = results.some((r) => r.result.isError);
     const outContent: ToolResult["content"] = [];
+    const collectedMedia: MediaFileRef[] = [];
     const textSections: string[] = [
       `Parallel batch completed: ${results.length} calls in ${totalMs}ms (max_concurrency=${maxConc})`,
     ];
@@ -1596,12 +1870,16 @@ export class PiMCPServer {
           outContent.push(blk);
         }
       }
+      if (Array.isArray(r.result._mediaFiles)) {
+        collectedMedia.push(...r.result._mediaFiles);
+      }
     }
 
     outContent.unshift({ type: "text", text: textSections.join("\n\n---\n\n") });
     return {
       isError: anyError,
       content: outContent,
+      ...(collectedMedia.length > 0 ? { _mediaFiles: collectedMedia } : {}),
     };
   }
 }
