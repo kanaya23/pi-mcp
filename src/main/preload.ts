@@ -39,6 +39,13 @@ const api: PiMcpApi = {
   startFunnel: () => ipcRenderer.invoke("pi:startFunnel") as Promise<MediatorState>,
   stopFunnel: () => ipcRenderer.invoke("pi:stopFunnel") as Promise<MediatorState>,
   newSession: () => ipcRenderer.invoke("pi:newSession") as Promise<MediatorState>,
+  exportTranscript: () =>
+    ipcRenderer.invoke("pi:exportTranscript") as Promise<{
+      ok: boolean;
+      path?: string;
+      count: number;
+      error?: string;
+    }>,
   resolveApproval: (id: string, approved: boolean, note?: string, allowScopeDir?: string) =>
     ipcRenderer.invoke("pi:resolveApproval", id, approved, note, allowScopeDir) as Promise<MediatorState>,
   readSkillDocument: (name: string) =>

@@ -1,7 +1,7 @@
 {
   "name": "pi-mcp-mediator",
   "productName": "Pi-MCP",
-  "version": "2.6.5-experimental",
+  "version": "2.6.6-experimental",
   "author": "kanaya23",
   "description": "Portable Windows & Linux Electron Mediator for Pi-MCP with zero-admin ngrok/Cloudflare/SSH tunnels, optional Tailscale Funnel, security modes, headless CLI, and CLI skill parity.",
   "main": "out/main/index.js",

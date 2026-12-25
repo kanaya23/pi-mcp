@@ -43,6 +43,56 @@ function tsNow(): string {
   return d.toTimeString().slice(0, 8);
 }
 
+export function formatTranscriptMarkdown(
+  activities: ActivityEntry[],
+  meta: { hostname?: string; version?: string; workspace?: string; exportedAt?: string } = {},
+): string {
+  const ordered = [...activities].reverse();
+  const lines: string[] = [
+    "# Pi-MCP Session Transcript",
+    "",
+    `- **Exported:** ${meta.exportedAt || new Date().toISOString()}`,
+    ...(meta.hostname ? [`- **Host:** ${meta.hostname}`] : []),
+    ...(meta.version ? [`- **Version:** v${meta.version.replace(/^v/i, "")}`] : []),
+    ...(meta.workspace ? [`- **Workspace:** \`${meta.workspace}\``] : []),
+    `- **Tool calls:** ${ordered.length}`,
+    "",
+    "---",
+    "",
+  ];
+
+  if (ordered.length === 0) {
+    lines.push("_No tool calls recorded in this session._", "");
+    return lines.join("\n");
+  }
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const a = ordered[i];
+    const devTag = a.deviceName ? ` · ${a.deviceName}` : "";
+    const durTag = typeof a.durationMs === "number" ? ` · ${a.durationMs}ms` : "";
+    lines.push(`## ${i + 1}. \`${a.toolName}\` — ${a.outcome.toUpperCase()} (\`${a.timestamp}\`${devTag}${durTag})`);
+    lines.push("");
+    if (a.summary) {
+      lines.push(`> ${a.summary.replace(/\r?\n/g, " ")}`);
+      lines.push("");
+    }
+    lines.push("**Arguments**");
+    lines.push("```json");
+    lines.push(a.argsJson || "{}");
+    lines.push("```");
+    lines.push("");
+    if (a.detail) {
+      lines.push("**Result**");
+      lines.push("```text");
+      lines.push(a.detail);
+      lines.push("```");
+      lines.push("");
+    }
+    lines.push("---", "");
+  }
+  return lines.join("\n");
+}
+
 function summarizeArgs(toolName: string, args: Record<string, unknown>): string {
   if (toolName === "bash") {
     if (Array.isArray(args.commands) && args.commands.length > 0) {

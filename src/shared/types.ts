@@ -221,6 +221,7 @@ export interface PiMcpApi {
   startFunnel(): Promise<MediatorState>;
   stopFunnel(): Promise<MediatorState>;
   newSession(): Promise<MediatorState>;
+  exportTranscript(): Promise<{ ok: boolean; path?: string; count: number; error?: string }>;
   resolveApproval(
     id: string,
     approved: boolean,

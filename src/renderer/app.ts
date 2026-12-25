@@ -104,6 +104,7 @@ const el = {
   devicesCount: document.getElementById("devices-count") as HTMLSpanElement,
   activityDeviceFilter: document.getElementById("activity-device-filter") as HTMLSelectElement,
   activityErrorsBtn: document.getElementById("activity-errors-btn") as HTMLButtonElement,
+  exportTranscriptBtn: document.getElementById("export-transcript-btn") as HTMLButtonElement,
   newSessionBtn: document.getElementById("new-session-btn") as HTMLButtonElement,
   skillSearchInput: document.getElementById("skill-search-input") as HTMLInputElement,
   previewEstablishBtn: document.getElementById("preview-establish-btn") as HTMLButtonElement,
@@ -510,6 +511,7 @@ function renderActivities(state: MediatorState): void {
   const activities = state.activities;
   const sessionEstablished = state.sessionEstablished;
   el.newSessionBtn.hidden = activeTab !== "activity" || (!sessionEstablished && activities.length === 0);
+  el.exportTranscriptBtn.hidden = activeTab !== "activity" || activities.length === 0;
   el.activityErrorsBtn.hidden = activeTab !== "activity" || activities.length === 0;
   el.activityErrorsBtn.setAttribute("aria-pressed", String(activityErrorsOnly));
 
@@ -1182,6 +1184,7 @@ function switchTab(tab: "activity" | "skills" | "instructions" | "devices" | "sh
   if (currentState) {
     el.newSessionBtn.hidden =
       tab !== "activity" || (!currentState.sessionEstablished && currentState.activities.length === 0);
+    el.exportTranscriptBtn.hidden = tab !== "activity" || currentState.activities.length === 0;
     el.activityErrorsBtn.hidden = tab !== "activity" || currentState.activities.length === 0;
   }
 }
@@ -1380,6 +1383,13 @@ document.querySelectorAll<HTMLButtonElement>(".role-pill").forEach((btn) => {
 el.activityErrorsBtn.addEventListener("click", () => {
   activityErrorsOnly = !activityErrorsOnly;
   if (currentState) renderActivities(currentState);
+});
+
+el.exportTranscriptBtn.addEventListener("click", async () => {
+  const res = await window.piMcp.exportTranscript();
+  if (res.ok) {
+    flashButtonLabel(el.exportTranscriptBtn, `Saved (${res.count})`);
+  }
 });
 
 el.newSessionBtn.addEventListener("click", async () => {

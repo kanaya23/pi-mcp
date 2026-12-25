@@ -20,7 +20,7 @@ import {
   selectReleaseAsset,
 } from "../src/main/updater";
 import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src/main/security";
-import { PiMCPServer } from "../src/main/server";
+import { formatTranscriptMarkdown, PiMCPServer } from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
 import { parseTailscaleStatusPeers, parseTailscaleWhois, pickTailscaleIpv4 } from "../src/main/tailscale";
 import { getLinuxEnv, getWindowsEnv } from "../src/main/tools";
@@ -2200,4 +2200,44 @@ test("ephemeral /shot one-time image hosting: HEAD safe, attachment download, bu
     await nodeServer.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("formatTranscriptMarkdown renders chronological entries with metadata and empty state", () => {
+  const empty = formatTranscriptMarkdown([], { hostname: "PC", version: "2.6.6-experimental", workspace: "C:\\" });
+  assert.match(empty, /No tool calls recorded/i);
+  assert.match(empty, /v2\.6\.6-experimental/);
+
+  // Activities are stored newest-first internally; exported transcript must be chronological (oldest -> newest)
+  const md = formatTranscriptMarkdown(
+    [
+      {
+        id: "2",
+        timestamp: "10:00:05",
+        toolName: "bash",
+        summary: "ls -la",
+        argsJson: '{\n  "command": "ls -la"\n}',
+        outcome: "ok",
+        durationMs: 42,
+        detail: "exit_code=0",
+        deviceName: "mantissa-parakeet",
+      },
+      {
+        id: "1",
+        timestamp: "10:00:01",
+        toolName: "establish",
+        summary: "Initialize",
+        argsJson: "{}",
+        outcome: "ok",
+        durationMs: 5,
+        deviceName: "This PC",
+      },
+    ],
+    { hostname: "PC", version: "2.6.6-experimental", workspace: "C:\\" },
+  );
+  const idxEstablish = md.indexOf("1. `establish`");
+  const idxBash = md.indexOf("2. `bash`");
+  assert.ok(idxEstablish > 0 && idxBash > idxEstablish, "Expected chronological order in transcript");
+  assert.match(md, /mantissa-parakeet/);
+  assert.match(md, /42ms/);
+  assert.match(md, /exit_code=0/);
 });

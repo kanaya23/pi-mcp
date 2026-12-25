@@ -11,6 +11,7 @@ import {
   shell,
   Tray,
 } from "electron";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -33,7 +34,7 @@ import { Config } from "./config";
 import { detectLocalLanIpv4, probeDeviceHealth } from "./devices";
 import { FlightRecorder } from "./flight_recorder";
 import { ApprovalManager } from "./security";
-import { PiMCPServer } from "./server";
+import { formatTranscriptMarkdown, PiMCPServer } from "./server";
 import { SkillRegistry } from "./skills";
 import { TailscaleManager } from "./tailscale";
 import { hasLocalNgrokAuthToken, TunnelManager } from "./tunnel";
@@ -682,6 +683,55 @@ function registerIpcHandlers(): void {
     mcpServer.resetSession();
     emitState();
     return buildState();
+  });
+
+  ipcMain.handle("pi:exportTranscript", async () => {
+    const activities = mcpServer.listActivities();
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 16);
+    const defaultPath = path.join(os.homedir(), "Downloads", `pi-mcp-transcript-${stamp}.md`);
+    const dlgOpts: Electron.SaveDialogOptions = {
+      title: "Export Session Transcript",
+      defaultPath,
+      filters: [
+        { name: "Markdown", extensions: ["md"] },
+        { name: "JSON", extensions: ["json"] },
+      ],
+    };
+    const res = mainWindow
+      ? await dialog.showSaveDialog(mainWindow, dlgOpts)
+      : await dialog.showSaveDialog(dlgOpts);
+    if (res.canceled || !res.filePath) {
+      return { ok: false, count: 0 };
+    }
+    try {
+      const savePath = res.filePath;
+      if (/\.json$/i.test(savePath)) {
+        const ordered = [...activities].reverse();
+        const payload = {
+          exportedAt: new Date().toISOString(),
+          hostname: os.hostname(),
+          version: app.getVersion(),
+          workspace: config.rootDir,
+          count: ordered.length,
+          activities: ordered,
+        };
+        fs.writeFileSync(savePath, JSON.stringify(payload, null, 2), "utf-8");
+      } else {
+        const md = formatTranscriptMarkdown(activities, {
+          hostname: os.hostname(),
+          version: app.getVersion(),
+          workspace: config.rootDir,
+        });
+        fs.writeFileSync(savePath, md, "utf-8");
+      }
+      return { ok: true, path: savePath, count: activities.length };
+    } catch (err) {
+      return {
+        ok: false,
+        count: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   });
 
   ipcMain.handle(
