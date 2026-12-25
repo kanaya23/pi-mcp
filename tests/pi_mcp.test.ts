@@ -12,6 +12,7 @@ import { Config } from "../src/main/config";
 import { DeviceRegistry, getPackageVersion } from "../src/main/devices";
 import { FlightRecorder } from "../src/main/flight_recorder";
 import {
+  buildWindowsSwapScript,
   compareVersions,
   detectInstallMode,
   evaluateReleasesForChannel,
@@ -2068,6 +2069,20 @@ test("updater handles semver, cross-channel switching (experimental <-> stable),
     atomEval.assetUrl,
     "https://github.com/kanaya23/pi-mcp/releases/download/v2.6.4-experimental/Pi-MCP.exe",
   );
+
+  // Swap script contains PID wait, size check, logging, and clean relaunch
+  const ps = buildWindowsSwapScript({
+    pidToWait: 12345,
+    srcPath: "C:\\Temp\\Pi-MCP.exe",
+    dstPath: "C:\\Users\\Me\\Desktop\\Pi-MCP.exe",
+    logPath: "C:\\Temp\\update.log",
+    expectedSize: 74382036,
+  });
+  assert.match(ps, /\$pidToWait = 12345/);
+  assert.match(ps, /\$expectedSize = 74382036/);
+  assert.match(ps, /Copy-Item -LiteralPath \$src -Destination \$dst -Force/);
+  assert.match(ps, /Start-Process -FilePath \$dst/);
+  assert.match(ps, /Swap succeeded/);
 });
 
 test("ephemeral /shot one-time image hosting: HEAD safe, attachment download, burn on first GET, and Controller->Node proxy URL", async () => {

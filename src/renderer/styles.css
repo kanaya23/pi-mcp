@@ -577,9 +577,31 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 }
 
 .compact-cta {
-  height: 30px;
-  padding: 0 14px;
+  min-height: 30px;
+  padding: 4px 14px;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.update-status-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.update-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.update-actions-row .tonal-btn,
+.update-actions-row .compact-cta {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pair-inline-bar {

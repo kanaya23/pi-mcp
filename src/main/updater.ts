@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -322,6 +322,106 @@ export async function checkUpstreamUpdate(
   }
 }
 
+export function buildWindowsSwapScript(opts: {
+  pidToWait: number;
+  srcPath: string;
+  dstPath: string;
+  logPath: string;
+  expectedSize: number;
+}): string {
+  const esc = (s: string) => s.replace(/'/g, "''");
+  return [
+    `$ErrorActionPreference = 'Stop'`,
+    `$pidToWait = ${opts.pidToWait}`,
+    `$src = '${esc(opts.srcPath)}'`,
+    `$dst = '${esc(opts.dstPath)}'`,
+    `$log = '${esc(opts.logPath)}'`,
+    `$expectedSize = ${opts.expectedSize}`,
+    `function Log($m) { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format 's') + "] " + $m) -ErrorAction SilentlyContinue }`,
+    `Log "Updater started (waiting for PID $pidToWait -> $dst, expected $expectedSize bytes)"`,
+    `for ($i = 0; $i -lt 80; $i++) {`,
+    `  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }`,
+    `  Start-Sleep -Milliseconds 250`,
+    `}`,
+    `Start-Sleep -Milliseconds 800`,
+    `$swapped = $false`,
+    `for ($attempt = 1; $attempt -le 40; $attempt++) {`,
+    `  try {`,
+    `    if (-not (Test-Path -LiteralPath $src)) { Log "Source missing: $src"; break }`,
+    `    Copy-Item -LiteralPath $src -Destination $dst -Force`,
+    `    $actualSize = (Get-Item -LiteralPath $dst).Length`,
+    `    if ($actualSize -ne $expectedSize) { throw "Size mismatch after copy ($actualSize != $expectedSize)" }`,
+    `    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue`,
+    `    $swapped = $true`,
+    `    Log "Swap succeeded on attempt $attempt ($actualSize bytes)"`,
+    `    break`,
+    `  } catch {`,
+    `    Log "Attempt $attempt failed: $($_.Exception.Message)"`,
+    `    Start-Sleep -Milliseconds 350`,
+    `  }`,
+    `}`,
+    `if ($swapped) {`,
+    `  Log "Relaunching $dst"`,
+    `  Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)`,
+    `} else {`,
+    `  Log "Swap failed; launching downloaded binary $src"`,
+    `  if (Test-Path -LiteralPath $src) { Start-Process -FilePath $src }`,
+    `}`,
+  ].join("\r\n");
+}
+
+function launchWindowsDetachedOutsideJob(scriptPath: string, logPath: string): "shell" | "wmi" | "spawn" {
+  const esc = (s: string) => s.replace(/'/g, "''");
+  const psArgs = `-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${scriptPath.replace(/"/g, '""')}"`;
+  const launcher = [
+    `$script = '${esc(scriptPath)}'`,
+    `$log = '${esc(logPath)}'`,
+    `$argsStr = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $script + '"'`,
+    `try {`,
+    `  $sw = [System.Activator]::CreateInstance([System.Type]::GetTypeFromCLSID([System.Guid]::Parse('9BA05972-F6A8-11CF-A442-00A0C90A8F39')))`,
+    `  $exp = $sw.Item().Document.Application`,
+    `  $exp.ShellExecute('powershell.exe', $argsStr, (Split-Path -Parent $script), 'open', 0)`,
+    `  Write-Output 'LAUNCH_METHOD=shell'`,
+    `  exit 0`,
+    `} catch {`,
+    `  Add-Content -LiteralPath $log -Value ("ShellWindows launch failed: " + $_.Exception.Message) -ErrorAction SilentlyContinue`,
+    `}`,
+    `try {`,
+    `  $cmd = 'powershell.exe ' + $argsStr`,
+    `  $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd }`,
+    `  if ($res.ReturnValue -eq 0) {`,
+    `    Write-Output 'LAUNCH_METHOD=wmi'`,
+    `    exit 0`,
+    `  }`,
+    `  Add-Content -LiteralPath $log -Value ("WMI launch return code: " + $res.ReturnValue) -ErrorAction SilentlyContinue`,
+    `} catch {`,
+    `  Add-Content -LiteralPath $log -Value ("WMI launch failed: " + $_.Exception.Message) -ErrorAction SilentlyContinue`,
+    `}`,
+    `exit 2`,
+  ].join("\r\n");
+
+  const encoded = Buffer.from(launcher, "utf16le").toString("base64");
+  const res = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+    { encoding: "utf-8", timeout: 10_000, windowsHide: true },
+  );
+  if (res.status === 0 && typeof res.stdout === "string") {
+    if (res.stdout.includes("LAUNCH_METHOD=shell")) return "shell";
+    if (res.stdout.includes("LAUNCH_METHOD=wmi")) return "wmi";
+  }
+
+  // Last-resort direct spawn
+  const child = spawn(
+    "powershell.exe",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
+    { detached: true, stdio: "ignore", windowsHide: true },
+  );
+  void psArgs;
+  child.unref();
+  return "spawn";
+}
+
 export async function downloadAndApplyUpdate(
   state: UpdateState,
   onQuit: () => Promise<void>,
@@ -401,44 +501,22 @@ export async function downloadAndApplyUpdate(
     }
     const scriptPath = path.join(tmpDir, "apply-update.ps1");
     const logPath = path.join(tmpDir, "update.log");
-    const esc = (s: string) => s.replace(/'/g, "''");
-    const ps = [
-      `$ErrorActionPreference = 'Stop'`,
-      `$pidToWait = ${process.pid}`,
-      `$src = '${esc(downloadedPath)}'`,
-      `$dst = '${esc(targetExe)}'`,
-      `$log = '${esc(logPath)}'`,
-      `for ($i = 0; $i -lt 80; $i++) {`,
-      `  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }`,
-      `  Start-Sleep -Milliseconds 250`,
-      `}`,
-      `Start-Sleep -Milliseconds 600`,
-      `$swapped = $false`,
-      `for ($attempt = 1; $attempt -le 30; $attempt++) {`,
-      `  try {`,
-      `    Copy-Item -LiteralPath $src -Destination $dst -Force`,
-      `    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue`,
-      `    $swapped = $true`,
-      `    break`,
-      `  } catch {`,
-      `    Add-Content -LiteralPath $log -Value "Attempt $attempt failed: $($_.Exception.Message)" -ErrorAction SilentlyContinue`,
-      `    Start-Sleep -Milliseconds 350`,
-      `  }`,
-      `}`,
-      `if ($swapped) {`,
-      `  Start-Process -FilePath $dst`,
-      `} else {`,
-      `  Start-Process -FilePath $src`,
-      `}`,
-    ].join("\r\n");
+    const expectedSize = fs.statSync(downloadedPath).size;
+    try {
+      if (fs.existsSync(logPath)) fs.unlinkSync(logPath);
+    } catch {
+      // ignore
+    }
+    const ps = buildWindowsSwapScript({
+      pidToWait: process.pid,
+      srcPath: downloadedPath,
+      dstPath: targetExe,
+      logPath,
+      expectedSize,
+    });
     fs.writeFileSync(scriptPath, `\ufeff${ps}`, "utf-8");
-    const child = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
-      { detached: true, stdio: "ignore", windowsHide: true },
-    );
-    child.unref();
-    setTimeout(() => void onQuit(), 200);
+    const method = launchWindowsDetachedOutsideJob(scriptPath, logPath);
+    setTimeout(() => void onQuit(), method === "spawn" ? 250 : 350);
     return { started: true, downloadedPath, message: "Swapping Pi-MCP.exe and relaunching..." };
   }
 
