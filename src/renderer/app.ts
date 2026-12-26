@@ -147,6 +147,10 @@ const el = {
   rearmEstablishBtn: document.getElementById("rearm-establish-btn") as HTMLButtonElement,
   optGlobalSkills: document.getElementById("opt-global-skills") as HTMLInputElement,
   optAutoFunnel: document.getElementById("opt-auto-funnel") as HTMLInputElement,
+  optTmpfilesTransfer: document.getElementById("opt-tmpfiles-transfer") as HTMLInputElement,
+  optTmpfilesEncryptRow: document.getElementById("opt-tmpfiles-encrypt-row") as HTMLLabelElement,
+  optTmpfilesEncrypt: document.getElementById("opt-tmpfiles-encrypt") as HTMLInputElement,
+  optCloudflareTransferRow: document.getElementById("opt-cloudflare-transfer-row") as HTMLLabelElement,
   optCloudflareTransfer: document.getElementById("opt-cloudflare-transfer") as HTMLInputElement,
   cfTransferStatus: document.getElementById("cf-transfer-status") as HTMLDivElement,
   ngrokSettingsBox: document.getElementById("ngrok-settings-box") as HTMLDivElement,
@@ -839,17 +843,30 @@ function renderSettingsValues(state: MediatorState): void {
   el.toggleSecretsBtn.textContent = revealSecrets ? "Hide credentials" : "Reveal credentials";
   el.optGlobalSkills.checked = state.includeGlobalAgentsSkills;
   el.optAutoFunnel.checked = state.autoStartFunnel;
+  el.optTmpfilesTransfer.checked = state.tmpfilesTransferEnabled;
+  el.optTmpfilesEncrypt.checked = state.tmpfilesEncryptEnabled;
+  el.optTmpfilesEncrypt.disabled = !state.tmpfilesTransferEnabled;
+  el.optTmpfilesEncryptRow.classList.toggle("is-disabled", !state.tmpfilesTransferEnabled);
+
   el.optCloudflareTransfer.checked = state.cloudflareTransfer.enabled;
+  el.optCloudflareTransfer.disabled = state.tmpfilesTransferEnabled;
+  el.optCloudflareTransferRow.classList.toggle("is-disabled", state.tmpfilesTransferEnabled);
   el.optRememberBoundary.checked = state.rememberWorkspaceBoundary;
 
   const cf = state.cloudflareTransfer;
-  if (!cf.enabled || cf.status === "off") {
+  if (state.tmpfilesTransferEnabled) {
+    el.cfTransferStatus.hidden = false;
+    el.cfTransferStatus.textContent = state.tmpfilesEncryptEnabled
+      ? "Overridden by tmpfiles.org Transfer (AES-256-GCM enabled)."
+      : "Overridden by tmpfiles.org Transfer.";
+    el.cfTransferStatus.className = "dialog-sub cf-transfer-status";
+  } else if (!cf.enabled || cf.status === "off") {
     el.cfTransferStatus.hidden = true;
     el.cfTransferStatus.textContent = "";
     el.cfTransferStatus.className = "dialog-sub cf-transfer-status";
   } else if (cf.status === "live") {
     el.cfTransferStatus.hidden = false;
-    el.cfTransferStatus.textContent = `Live: ${cf.url}`;
+    el.cfTransferStatus.textContent = `Live: ${cf.url} (note: trycloudflare.com may return 403 to Google-Agent)`;
     el.cfTransferStatus.className = "dialog-sub cf-transfer-status is-live";
   } else if (cf.status === "starting") {
     el.cfTransferStatus.hidden = false;
@@ -1519,6 +1536,14 @@ el.optAutoFunnel.addEventListener("change", async () => {
 
 el.optCloudflareTransfer.addEventListener("change", async () => {
   render(await window.piMcp.setCloudflareTransfer(el.optCloudflareTransfer.checked));
+});
+
+el.optTmpfilesTransfer.addEventListener("change", async () => {
+  render(await window.piMcp.setTmpfilesTransfer(el.optTmpfilesTransfer.checked));
+});
+
+el.optTmpfilesEncrypt.addEventListener("change", async () => {
+  render(await window.piMcp.setTmpfilesEncrypt(el.optTmpfilesEncrypt.checked));
 });
 
 el.optRememberBoundary.addEventListener("change", async () => {

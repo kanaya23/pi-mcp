@@ -12,6 +12,13 @@ import { Config } from "../src/main/config";
 import { DeviceRegistry, getPackageVersion } from "../src/main/devices";
 import { FlightRecorder } from "../src/main/flight_recorder";
 import {
+  decryptAes256Gcm,
+  encryptAes256Gcm,
+  extractTmpfilesDirectUrl,
+  formatTmpfilesNote,
+  uploadBufferToTmpfiles,
+} from "../src/main/tmpfiles";
+import {
   buildWindowsSwapScript,
   compareVersions,
   detectInstallMode,
@@ -2498,6 +2505,71 @@ test("Cloudflare Transfer routes images & videos over mediaPublicUrl and support
     assert.match(fallbackText, /https:\/\/funnel\.example\.ts\.net\/shot\//);
   } finally {
     await srv.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("tmpfiles.org upload extracts signed direct URL, AES-256-GCM encrypts/decrypts round-trip, and config flags persist", async () => {
+  // 1. AES-256-GCM round-trip + tamper detection
+  const secretMsg = Buffer.from("secret-video-frame-bytes-0123456789");
+  const enc = encryptAes256Gcm(secretMsg);
+  assert.equal(enc.keyHex.length, 64);
+  assert.equal(enc.data.length, secretMsg.length + 28);
+  assert.deepEqual(decryptAes256Gcm(enc.data, enc.keyHex), secretMsg);
+  const tampered = Buffer.from(enc.data);
+  tampered[tampered.length - 1] ^= 0xff;
+  assert.throws(() => decryptAes256Gcm(tampered, enc.keyHex));
+
+  // 2. Signed direct URL extraction from tmpfiles.org HTML page
+  const html = `<a class="download" href="https://tmpfiles.org/dl/1798271149.abc123/wIAqNsnn2DFu/clip.mp4.enc">Download</a>`;
+  assert.equal(
+    extractTmpfilesDirectUrl(html, "https://tmpfiles.org/wIAqNsnn2DFu/clip.mp4.enc"),
+    "https://tmpfiles.org/dl/1798271149.abc123/wIAqNsnn2DFu/clip.mp4.enc",
+  );
+
+  // 3. Mocked encrypted upload verifies expire=3600, .enc filename, and decrypt note
+  let capturedBody = "";
+  const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    if (u.includes("/api/v1/upload")) {
+      capturedBody = Buffer.from(init?.body as Uint8Array).toString("latin1");
+      return new Response(JSON.stringify({ status: "success", data: { url: "https://tmpfiles.org/abc/test.mp4.enc" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(`<a href="https://tmpfiles.org/dl/999.sig/abc/test.mp4.enc">DL</a>`, { status: 200 });
+  }) as typeof fetch;
+
+  const up = await uploadBufferToTmpfiles({
+    data: secretMsg,
+    filename: "test.mp4",
+    mimeType: "video/mp4",
+    expireSec: 3600,
+    encrypt: true,
+    fetchFn: mockFetch,
+  });
+  assert.equal(up.encrypted, true);
+  assert.equal(up.expireSec, 3600);
+  assert.equal(up.filename, "test.mp4.enc");
+  assert.equal(up.directUrl, "https://tmpfiles.org/dl/999.sig/abc/test.mp4.enc");
+  assert.match(capturedBody, /name="expire"\r\n\r\n3600/);
+  assert.ok(!capturedBody.includes(secretMsg.toString("latin1")), "Plaintext must NOT be uploaded when encrypted");
+  const note = formatTmpfilesNote(up, "mp4");
+  assert.match(note, /AES-256-GCM/);
+  assert.match(note, /Decrypt \(Python\)/);
+  assert.match(note, new RegExp(up.keyHex!));
+
+  // 4. Config persistence round-trip
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-tf-"));
+  try {
+    const cfg = new Config({ dataDir: tmpRoot, rootDir: tmpRoot }, true);
+    cfg.setTmpfilesTransferEnabled(true);
+    cfg.setTmpfilesEncryptEnabled(true);
+    const reloaded = new Config({ dataDir: tmpRoot, rootDir: tmpRoot }, true);
+    assert.equal(reloaded.tmpfilesTransferEnabled, true);
+    assert.equal(reloaded.tmpfilesEncryptEnabled, true);
+  } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

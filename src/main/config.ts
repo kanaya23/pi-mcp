@@ -45,6 +45,8 @@ export interface MediatorConfigOptions {
   activeDeviceId?: string;
   persistLanShare?: boolean;
   cloudflareTransferEnabled?: boolean;
+  tmpfilesTransferEnabled?: boolean;
+  tmpfilesEncryptEnabled?: boolean;
   updateChannel?: UpdateChannel;
 }
 
@@ -81,6 +83,8 @@ interface StoredPrefs {
   activeDeviceId?: string;
   persistLanShare?: boolean;
   cloudflareTransferEnabled?: boolean;
+  tmpfilesTransferEnabled?: boolean;
+  tmpfilesEncryptEnabled?: boolean;
   updateChannel?: UpdateChannel;
 }
 
@@ -163,6 +167,8 @@ export class Config {
   public persistentLanToken = "";
   public savedDevices: SavedPairedDevice[] = [];
   public cloudflareTransferEnabled = false;
+  public tmpfilesTransferEnabled = false;
+  public tmpfilesEncryptEnabled = false;
   public mediaPublicUrl = "";
   public updateChannel: UpdateChannel = "experimental";
 
@@ -216,6 +222,8 @@ export class Config {
     this.activeDeviceId = String(opts.activeDeviceId ?? prefs.activeDeviceId ?? "local").trim() || "local";
     this.persistLanShare = opts.persistLanShare ?? prefs.persistLanShare ?? false;
     this.cloudflareTransferEnabled = opts.cloudflareTransferEnabled ?? prefs.cloudflareTransferEnabled ?? false;
+    this.tmpfilesTransferEnabled = opts.tmpfilesTransferEnabled ?? prefs.tmpfilesTransferEnabled ?? false;
+    this.tmpfilesEncryptEnabled = opts.tmpfilesEncryptEnabled ?? prefs.tmpfilesEncryptEnabled ?? false;
     this.updateChannel = (opts.updateChannel ?? prefs.updateChannel) === "stable" ? "stable" : "experimental";
     this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
     this.workspaceBoundaries =
@@ -340,6 +348,8 @@ export class Config {
       activeDeviceId: this.activeDeviceId,
       persistLanShare: this.persistLanShare,
       cloudflareTransferEnabled: this.cloudflareTransferEnabled,
+      tmpfilesTransferEnabled: this.tmpfilesTransferEnabled,
+      tmpfilesEncryptEnabled: this.tmpfilesEncryptEnabled,
       updateChannel: this.updateChannel,
     };
     atomicWriteJson(this.prefsPath, payload);
@@ -624,6 +634,19 @@ export class Config {
     if (!this.cloudflareTransferEnabled) {
       this.mediaPublicUrl = "";
     }
+    this._savePrefs();
+  }
+
+  public setTmpfilesTransferEnabled(enabled: boolean): void {
+    this.tmpfilesTransferEnabled = Boolean(enabled);
+    if (this.tmpfilesTransferEnabled) {
+      this.mediaPublicUrl = "";
+    }
+    this._savePrefs();
+  }
+
+  public setTmpfilesEncryptEnabled(enabled: boolean): void {
+    this.tmpfilesEncryptEnabled = Boolean(enabled);
     this._savePrefs();
   }
 }

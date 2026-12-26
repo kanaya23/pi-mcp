@@ -95,6 +95,10 @@ const api: PiMcpApi = {
     ipcRenderer.invoke("pi:setPersistLanShare", enabled) as Promise<MediatorState>,
   setCloudflareTransfer: (enabled: boolean) =>
     ipcRenderer.invoke("pi:setCloudflareTransfer", enabled) as Promise<MediatorState>,
+  setTmpfilesTransfer: (enabled: boolean) =>
+    ipcRenderer.invoke("pi:setTmpfilesTransfer", enabled) as Promise<MediatorState>,
+  setTmpfilesEncrypt: (enabled: boolean) =>
+    ipcRenderer.invoke("pi:setTmpfilesEncrypt", enabled) as Promise<MediatorState>,
   setUpdateChannel: (channel: UpdateChannel) =>
     ipcRenderer.invoke("pi:setUpdateChannel", channel) as Promise<MediatorState>,
   checkForUpdates: () => ipcRenderer.invoke("pi:checkForUpdates") as Promise<MediatorState>,

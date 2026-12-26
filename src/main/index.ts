@@ -184,6 +184,8 @@ function buildState(): MediatorState {
     updateChannel: config.updateChannel,
     updateState: { ...updateState },
     cloudflareTransfer: { ...cfTransferState },
+    tmpfilesTransferEnabled: config.tmpfilesTransferEnabled,
+    tmpfilesEncryptEnabled: config.tmpfilesEncryptEnabled,
   };
 }
 
@@ -582,7 +584,7 @@ async function stopCloudflareTransfer(): Promise<void> {
 }
 
 function scheduleCfRetry(gen: number, attempt: number, errorMsg: string): void {
-  if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) return;
+  if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled || config.tmpfilesTransferEnabled) return;
   clearCfTimers();
   config.mediaPublicUrl = "";
   const delays = [3, 5, 10, 15, 30];
@@ -619,7 +621,7 @@ function scheduleCfRetry(gen: number, attempt: number, errorMsg: string): void {
 }
 
 async function runCloudflareTransferAttempt(gen: number, attempt: number): Promise<void> {
-  if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) return;
+  if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled || config.tmpfilesTransferEnabled) return;
   clearCfTimers();
   config.mediaPublicUrl = "";
   cfTransferState = {
@@ -1061,11 +1063,29 @@ function registerIpcHandlers(): void {
   ipcMain.handle("pi:setCloudflareTransfer", async (_e, enabled: boolean) => {
     const next = Boolean(enabled);
     config.setCloudflareTransferEnabled(next);
-    if (next) {
+    if (next && !config.tmpfilesTransferEnabled) {
       startCloudflareTransferLoop();
     } else {
       await stopCloudflareTransfer();
     }
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setTmpfilesTransfer", async (_e, enabled: boolean) => {
+    const next = Boolean(enabled);
+    config.setTmpfilesTransferEnabled(next);
+    if (next) {
+      await stopCloudflareTransfer();
+    } else if (config.cloudflareTransferEnabled) {
+      startCloudflareTransferLoop();
+    }
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:setTmpfilesEncrypt", (_e, enabled: boolean) => {
+    config.setTmpfilesEncryptEnabled(Boolean(enabled));
     emitState();
     return buildState();
   });
@@ -1174,7 +1194,7 @@ if (!gotLock) {
     if (!NO_FUNNEL && config.autoStartFunnel) {
       void startFunnelFlow();
     }
-    if (config.cloudflareTransferEnabled) {
+    if (config.cloudflareTransferEnabled && !config.tmpfilesTransferEnabled) {
       startCloudflareTransferLoop();
     }
   });

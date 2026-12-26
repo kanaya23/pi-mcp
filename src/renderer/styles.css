@@ -1138,7 +1138,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   padding: 0;
   background: var(--md-surface-low);
   color: var(--md-on-surface);
-  width: min(560px, 92vw);
+  width: min(600px, 94vw);
   max-height: 88vh;
   box-shadow: var(--md-elevation);
 }
@@ -1182,8 +1182,57 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 .dialog-body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   overflow-y: auto;
+  padding-right: 4px;
+}
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 16px;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+}
+
+.settings-group-title {
+  margin: 0 0 2px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--md-on-surface-variant);
+}
+
+.settings-subgroup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--md-outline-variant);
+}
+
+.sub-switch-row {
+  padding-left: 16px;
+  font-size: 12.5px;
+  color: var(--md-on-surface-variant);
+}
+
+.switch-row.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-group .mono-box {
+  background: var(--md-surface-low);
 }
 
 .dialog-footer {
@@ -1684,7 +1733,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="swiss-cli"] .share-qr-svg,
 :root[data-ui-style="swiss-cli"] .share-error,
 :root[data-ui-style="swiss-cli"] .pair-inline-bar,
-:root[data-ui-style="swiss-cli"] .pair-inline-input {
+:root[data-ui-style="swiss-cli"] .pair-inline-input,
+:root[data-ui-style="swiss-cli"] .settings-group {
   border-radius: 0px;
 }
 
@@ -2174,7 +2224,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 :root[data-ui-style="powerline"] .share-qr-svg,
 :root[data-ui-style="powerline"] .share-error,
 :root[data-ui-style="powerline"] .pair-inline-bar,
-:root[data-ui-style="powerline"] .pair-inline-input {
+:root[data-ui-style="powerline"] .pair-inline-input,
+:root[data-ui-style="powerline"] .settings-group {
   border-radius: 0px;
 }
 

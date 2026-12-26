@@ -13,6 +13,12 @@ import { OAuthStore } from "./oauth";
 import { ApprovalManager, evaluateToolCall } from "./security";
 import { SkillRegistry } from "./skills";
 import { TailscaleManager, type TailscaleWhoisInfo } from "./tailscale";
+import {
+  formatTmpfilesNote,
+  TMPFILES_DEFAULT_EXPIRE_SEC,
+  uploadBufferToTmpfiles,
+  uploadFileToTmpfiles,
+} from "./tmpfiles";
 import { PiToolset, type MediaFileRef, type ToolResult } from "./tools";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -672,30 +678,62 @@ export class PiMCPServer {
     }
   }
 
-  private _attachEphemeralShotUrls(result: Record<string, unknown>, isProxiedHop: boolean): void {
-    if (isProxiedHop || !this._mediaBaseUrl() || result.isError) return;
+  private async _attachEphemeralShotUrls(result: Record<string, unknown>, isProxiedHop: boolean): Promise<void> {
+    if (isProxiedHop || result.isError) return;
     if (!Array.isArray(result.content)) return;
     const content = result.content as Array<Record<string, unknown>>;
-    const links: string[] = [];
+    const useTmpfiles = this.config.tmpfilesTransferEnabled;
+    if (!useTmpfiles && !this._mediaBaseUrl()) return;
+
+    const notes: string[] = [];
+    const shotLinks: string[] = [];
     for (const blk of content) {
       if (blk && blk.type === "image" && typeof blk.data === "string" && blk.data.length > 0) {
         try {
           const buf = Buffer.from(blk.data, "base64");
           if (buf.length === 0) continue;
           const mime = typeof blk.mimeType === "string" && blk.mimeType ? blk.mimeType : "image/png";
-          const shot = this.registerEphemeralShot(buf, mime);
-          if (shot.url) {
-            links.push(shot.url);
+          const ext = mimeToExt(mime);
+          if (useTmpfiles) {
+            try {
+              const up = await uploadBufferToTmpfiles({
+                data: buf,
+                filename: `pi-shot-${crypto.randomBytes(4).toString("hex")}.${ext}`,
+                mimeType: mime,
+                expireSec: TMPFILES_DEFAULT_EXPIRE_SEC,
+                encrypt: this.config.tmpfilesEncryptEnabled,
+              });
+              notes.push(formatTmpfilesNote(up, ext));
+              continue;
+            } catch (err) {
+              const fallback = this._mediaBaseUrl() ? " (falling back to mediator tunnel)" : "";
+              notes.push(`tmpfiles.org upload failed${fallback}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+          if (this._mediaBaseUrl()) {
+            const shot = this.registerEphemeralShot(buf, mime);
+            if (shot.url) {
+              shotLinks.push(shot.url);
+            }
           }
         } catch {
           // ignore malformed image payloads
         }
       }
     }
-    this._appendShotLinksToContent(content, links, Math.max(1, Math.round(EPHEMERAL_SHOT_TTL_MS / 60_000)));
+    if (notes.length > 0) {
+      const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
+      const joined = notes.join("\n");
+      if (firstText) {
+        firstText.text = `${String(firstText.text)}\n${joined}`;
+      } else {
+        content.unshift({ type: "text", text: joined });
+      }
+    }
+    this._appendShotLinksToContent(content, shotLinks, Math.max(1, Math.round(EPHEMERAL_SHOT_TTL_MS / 60_000)));
   }
 
-  private _attachLocalMediaFiles(result: ToolResult, isProxiedHop: boolean): void {
+  private async _attachLocalMediaFiles(result: ToolResult, isProxiedHop: boolean): Promise<void> {
     const files = result._mediaFiles;
     delete result._mediaFiles;
     if (!files || files.length === 0 || result.isError) return;
@@ -716,21 +754,47 @@ export class PiMCPServer {
       return;
     }
 
-    if (!this._mediaBaseUrl()) {
+    const useTmpfiles = this.config.tmpfilesTransferEnabled;
+    if (!useTmpfiles && !this._mediaBaseUrl()) {
       const firstText = result.content.find((b) => b.type === "text");
       if (firstText && firstText.type === "text") {
-        firstText.text += "\nStart a public tunnel to generate a one-time HTTPS download URL for this video.";
+        firstText.text += "\nStart a public tunnel (or enable tmpfiles.org Transfer in Settings) to generate a download URL for this video.";
       }
       return;
     }
 
+    const notes: string[] = [];
     const links: string[] = [];
     for (const f of files) {
       if (!fs.existsSync(f.filePath)) continue;
-      const reg = this.registerEphemeralFile(f.filePath, f.mimeType, f.size, {
-        deleteFileOnRemove: false,
-      });
-      if (reg.url) links.push(reg.url);
+      if (useTmpfiles) {
+        try {
+          const ext = mimeToExt(f.mimeType);
+          const up = await uploadFileToTmpfiles({
+            filePath: f.filePath,
+            mimeType: f.mimeType,
+            expireSec: TMPFILES_DEFAULT_EXPIRE_SEC,
+            encrypt: this.config.tmpfilesEncryptEnabled,
+          });
+          notes.push(formatTmpfilesNote(up, ext));
+          continue;
+        } catch (err) {
+          const fallback = this._mediaBaseUrl() ? " (falling back to mediator tunnel)" : "";
+          notes.push(`tmpfiles.org upload failed${fallback}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (this._mediaBaseUrl()) {
+        const reg = this.registerEphemeralFile(f.filePath, f.mimeType, f.size, {
+          deleteFileOnRemove: false,
+        });
+        if (reg.url) links.push(reg.url);
+      }
+    }
+    if (notes.length > 0) {
+      const firstText = result.content.find((b) => b.type === "text");
+      if (firstText && firstText.type === "text") {
+        firstText.text += `\n${notes.join("\n")}`;
+      }
     }
     this._appendShotLinksToContent(result.content as Array<Record<string, unknown>>, links, ttlMin);
   }
@@ -746,14 +810,16 @@ export class PiMCPServer {
     if (!Array.isArray(resObj.content)) return;
     const content = resObj.content as Array<Record<string, unknown>>;
 
-    if (!this._mediaBaseUrl()) {
+    const useTmpfiles = this.config.tmpfilesTransferEnabled;
+    if (!useTmpfiles && !this._mediaBaseUrl()) {
       const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
       if (firstText) {
-        firstText.text = `${String(firstText.text)}\nStart a public tunnel on the Controller to generate a one-time HTTPS download URL for this remote video.`;
+        firstText.text = `${String(firstText.text)}\nStart a public tunnel (or enable tmpfiles.org Transfer) on the Controller to generate a download URL for this remote video.`;
       }
       return;
     }
 
+    const notes: string[] = [];
     const links: string[] = [];
     const base = nodeBaseUrl.replace(/\/+$/, "");
     for (const item of nodeMedia) {
@@ -761,16 +827,47 @@ export class PiMCPServer {
       try {
         const ext = mimeToExt(item.mimeType || "video/mp4");
         const fetched = await downloadRemoteToTempFile(`${base}${item.path}`, ext, MAX_EPHEMERAL_FILE_BYTES);
-        const reg = this.registerEphemeralFile(fetched.filePath, item.mimeType || "video/mp4", fetched.size, {
-          deleteFileOnRemove: true,
-        });
-        if (reg.url) links.push(reg.url);
-      } catch (err) {
-        const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
-        const msg = `Could not stage remote video: ${err instanceof Error ? err.message : String(err)}`;
-        if (firstText) {
-          firstText.text = `${String(firstText.text)}\n${msg}`;
+        if (useTmpfiles) {
+          try {
+            const up = await uploadFileToTmpfiles({
+              filePath: fetched.filePath,
+              mimeType: item.mimeType || "video/mp4",
+              expireSec: TMPFILES_DEFAULT_EXPIRE_SEC,
+              encrypt: this.config.tmpfilesEncryptEnabled,
+            });
+            try {
+              if (fs.existsSync(fetched.filePath)) fs.unlinkSync(fetched.filePath);
+            } catch {
+              // ignore cleanup
+            }
+            notes.push(formatTmpfilesNote(up, ext));
+            continue;
+          } catch (err) {
+            const fallback = this._mediaBaseUrl() ? " (falling back to mediator tunnel)" : "";
+            notes.push(`tmpfiles.org upload failed${fallback}: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
+        if (this._mediaBaseUrl()) {
+          const reg = this.registerEphemeralFile(fetched.filePath, item.mimeType || "video/mp4", fetched.size, {
+            deleteFileOnRemove: true,
+          });
+          if (reg.url) links.push(reg.url);
+        } else {
+          try {
+            if (fs.existsSync(fetched.filePath)) fs.unlinkSync(fetched.filePath);
+          } catch {
+            // ignore cleanup
+          }
+        }
+      } catch (err) {
+        const msg = `Could not stage remote video: ${err instanceof Error ? err.message : String(err)}`;
+        notes.push(msg);
+      }
+    }
+    if (notes.length > 0) {
+      const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
+      if (firstText) {
+        firstText.text = `${String(firstText.text)}\n${notes.join("\n")}`;
       }
     }
     this._appendShotLinksToContent(content, links, Math.max(1, Math.round(EPHEMERAL_VIDEO_TTL_MS / 60_000)));
@@ -1505,7 +1602,7 @@ export class PiMCPServer {
         }
         const resObj = forwarded.body?.result as Record<string, unknown> | undefined;
         if (isToolCall && resObj) {
-          this._attachEphemeralShotUrls(resObj, isProxiedHop);
+          await this._attachEphemeralShotUrls(resObj, isProxiedHop);
           await this._attachProxiedNodeMedia(resObj, targetRec.peer.url, isProxiedHop);
         }
         if (isToolCall) {
@@ -1656,8 +1753,8 @@ export class PiMCPServer {
         this.sessionEstablished = true;
       }
 
-      this._attachEphemeralShotUrls(result as unknown as Record<string, unknown>, isProxiedHop);
-      this._attachLocalMediaFiles(result, isProxiedHop);
+      await this._attachEphemeralShotUrls(result as unknown as Record<string, unknown>, isProxiedHop);
+      await this._attachLocalMediaFiles(result, isProxiedHop);
 
       return {
         response: isNotification ? null : { jsonrpc: "2.0", id: reqId, result },

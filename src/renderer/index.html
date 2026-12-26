@@ -246,163 +246,186 @@
       </div>
 
       <div class="dialog-body">
-        <div class="field-group">
-          <div class="field-label">MCP Server URL <span id="conn-provider-label" class="field-label-tag"></span></div>
-          <div class="copy-row">
-            <code id="conn-url" class="mono-box"></code>
-            <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-url">Copy</button>
-          </div>
-        </div>
-
-        <div class="cred-grid">
+        <section class="settings-group" aria-label="Connection">
+          <h3 class="settings-group-title">Connection</h3>
           <div class="field-group">
-            <div class="field-label">Client ID</div>
+            <div class="field-label">MCP Server URL <span id="conn-provider-label" class="field-label-tag"></span></div>
             <div class="copy-row">
-              <code id="conn-client-id" class="mono-box masked"></code>
-              <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-client-id">Copy</button>
+              <code id="conn-url" class="mono-box"></code>
+              <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-url">Copy</button>
             </div>
           </div>
-          <div class="field-group">
-            <div class="field-label">Client Secret</div>
-            <div class="copy-row">
-              <code id="conn-client-secret" class="mono-box masked"></code>
-              <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-client-secret">Copy</button>
+
+          <div class="cred-grid">
+            <div class="field-group">
+              <div class="field-label">Client ID</div>
+              <div class="copy-row">
+                <code id="conn-client-id" class="mono-box masked"></code>
+                <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-client-id">Copy</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <div class="field-label">Client Secret</div>
+              <div class="copy-row">
+                <code id="conn-client-secret" class="mono-box masked"></code>
+                <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-client-secret">Copy</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <div class="field-label">Admin Passphrase</div>
+              <div class="copy-row">
+                <code id="conn-admin-pw" class="mono-box masked"></code>
+                <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-admin-pw">Copy</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <div class="field-label">Bearer Token</div>
+              <div class="copy-row">
+                <code id="conn-bearer" class="mono-box masked"></code>
+                <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-bearer">Copy</button>
+              </div>
             </div>
           </div>
-          <div class="field-group">
-            <div class="field-label">Admin Passphrase</div>
-            <div class="copy-row">
-              <code id="conn-admin-pw" class="mono-box masked"></code>
-              <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-admin-pw">Copy</button>
+
+          <div class="inline-row">
+            <button id="toggle-secrets-btn" class="text-btn" type="button">Reveal credentials</button>
+            <div class="inline-actions">
+              <button id="open-logs-btn" class="text-btn" type="button">Open logs</button>
+              <button id="rearm-establish-btn" class="tonal-btn" type="button">New Session</button>
             </div>
           </div>
-          <div class="field-group">
-            <div class="field-label">Bearer Token</div>
-            <div class="copy-row">
-              <code id="conn-bearer" class="mono-box masked"></code>
-              <button class="tonal-btn copy-btn" type="button" data-copy-target="conn-bearer">Copy</button>
+        </section>
+
+        <section class="settings-group" aria-label="Network and media transfer">
+          <h3 class="settings-group-title">Network &amp; Media Transfer</h3>
+
+          <label class="switch-row">
+            <span>Auto-start public tunnel on launch</span>
+            <input id="opt-auto-funnel" type="checkbox" />
+          </label>
+
+          <div class="theme-row">
+            <span class="field-label">Tunnel provider</span>
+            <div class="theme-pills provider-pills" role="radiogroup" aria-label="Tunnel provider">
+              <button class="provider-pill" type="button" data-provider="auto">Auto</button>
+              <button class="provider-pill" type="button" data-provider="ngrok">ngrok</button>
+              <button class="provider-pill" type="button" data-provider="cloudflare">Cloudflare</button>
+              <button class="provider-pill" type="button" data-provider="ssh">SSH</button>
+              <button class="provider-pill" type="button" data-provider="tailscale">Tailscale</button>
+              <button class="provider-pill" type="button" data-provider="local">Local</button>
             </div>
           </div>
-        </div>
 
-        <div class="inline-row">
-          <button id="toggle-secrets-btn" class="text-btn" type="button">Reveal credentials</button>
-          <div style="display:flex;gap:8px;">
-            <button id="open-logs-btn" class="text-btn" type="button">Open logs</button>
-            <button id="rearm-establish-btn" class="tonal-btn" type="button">New Session</button>
-          </div>
-        </div>
-
-        <hr class="divider" />
-
-        <div class="theme-row">
-          <span class="field-label">Device role</span>
-          <div class="theme-pills" role="radiogroup" aria-label="Device role">
-            <button class="role-pill" type="button" data-role="controller">Controller</button>
-            <button class="role-pill" type="button" data-role="node">Node</button>
-          </div>
-        </div>
-
-        <label id="opt-tailnet-row" class="switch-row">
-          <span>Allow Tailscale Controller access (<code>tailscale whois</code>)</span>
-          <input id="opt-tailnet-access" type="checkbox" />
-        </label>
-
-        <hr class="divider" />
-
-        <label class="switch-row">
-          <span>Include global <code>~/.agents/skills</code></span>
-          <input id="opt-global-skills" type="checkbox" />
-        </label>
-
-        <label class="switch-row">
-          <span>Auto-start public tunnel on launch</span>
-          <input id="opt-auto-funnel" type="checkbox" />
-        </label>
-
-        <label class="switch-row">
-          <span>Cloudflare Transfer (route images &amp; videos)</span>
-          <input id="opt-cloudflare-transfer" type="checkbox" />
-        </label>
-        <div id="cf-transfer-status" class="dialog-sub cf-transfer-status" hidden></div>
-
-        <div class="theme-row">
-          <span class="field-label">Tunnel provider</span>
-          <div class="theme-pills provider-pills" role="radiogroup" aria-label="Tunnel provider">
-            <button class="provider-pill" type="button" data-provider="auto">Auto</button>
-            <button class="provider-pill" type="button" data-provider="ngrok">ngrok</button>
-            <button class="provider-pill" type="button" data-provider="cloudflare">Cloudflare</button>
-            <button class="provider-pill" type="button" data-provider="ssh">SSH</button>
-            <button class="provider-pill" type="button" data-provider="tailscale">Tailscale</button>
-            <button class="provider-pill" type="button" data-provider="local">Local</button>
-          </div>
-        </div>
-
-        <div id="ngrok-settings-box" class="ngrok-settings-box" hidden>
-          <div class="ngrok-head">
-            <span class="field-label">ngrok Settings</span>
-            <span id="ngrok-local-badge" class="field-label-tag" hidden>Local ngrok.yml detected</span>
-          </div>
-          <input
-            id="ngrok-token-input"
-            class="ngrok-input"
-            type="password"
-            autocomplete="off"
-            placeholder="Authtoken (optional if ngrok.yml configured)"
-            aria-label="ngrok authtoken"
-          />
-          <div class="ngrok-row">
+          <div id="ngrok-settings-box" class="ngrok-settings-box" hidden>
+            <div class="ngrok-head">
+              <span class="field-label">ngrok Settings</span>
+              <span id="ngrok-local-badge" class="field-label-tag" hidden>Local ngrok.yml detected</span>
+            </div>
             <input
-              id="ngrok-domain-input"
+              id="ngrok-token-input"
               class="ngrok-input"
-              type="text"
+              type="password"
               autocomplete="off"
-              placeholder="Static domain (optional, e.g. name.ngrok-free.app)"
-              aria-label="ngrok static domain"
+              placeholder="Authtoken (optional if ngrok.yml configured)"
+              aria-label="ngrok authtoken"
             />
-            <button id="ngrok-save-btn" class="tonal-btn" type="button">Save &amp; Connect</button>
+            <div class="ngrok-row">
+              <input
+                id="ngrok-domain-input"
+                class="ngrok-input"
+                type="text"
+                autocomplete="off"
+                placeholder="Static domain (optional, e.g. name.ngrok-free.app)"
+                aria-label="ngrok static domain"
+              />
+              <button id="ngrok-save-btn" class="tonal-btn" type="button">Save &amp; Connect</button>
+            </div>
           </div>
-        </div>
 
-        <label class="switch-row">
-          <span>Remember Jailed / Full PC per workspace</span>
-          <input id="opt-remember-boundary" type="checkbox" />
-        </label>
+          <div class="settings-subgroup">
+            <label class="switch-row">
+              <span>tmpfiles.org Transfer <span class="field-label-tag">60 min · max 100 MB</span></span>
+              <input id="opt-tmpfiles-transfer" type="checkbox" />
+            </label>
 
-        <div class="theme-row">
-          <span class="field-label">Appearance</span>
-          <div class="theme-pills" role="radiogroup" aria-label="Appearance theme">
-            <button class="theme-pill" type="button" data-theme="system">System</button>
-            <button class="theme-pill" type="button" data-theme="light">Light</button>
-            <button class="theme-pill" type="button" data-theme="dark">Dark</button>
+            <label id="opt-tmpfiles-encrypt-row" class="switch-row sub-switch-row">
+              <span>Encrypt uploads (AES-256-GCM before upload)</span>
+              <input id="opt-tmpfiles-encrypt" type="checkbox" />
+            </label>
+
+            <label id="opt-cloudflare-transfer-row" class="switch-row">
+              <span>Cloudflare Transfer <span class="field-label-tag">optional</span></span>
+              <input id="opt-cloudflare-transfer" type="checkbox" />
+            </label>
+            <div id="cf-transfer-status" class="dialog-sub cf-transfer-status" hidden></div>
           </div>
-        </div>
+        </section>
 
-        <div class="theme-row">
-          <span class="field-label">Interface style</span>
-          <div class="theme-pills" role="radiogroup" aria-label="Interface style">
-            <button class="style-pill" type="button" data-ui-style="material">Material You</button>
-            <button class="style-pill" type="button" data-ui-style="swiss-cli">Swiss CLI</button>
-            <button class="style-pill" type="button" data-ui-style="powerline">Powerline</button>
-          </div>
-        </div>
+        <section class="settings-group" aria-label="Device and workspace">
+          <h3 class="settings-group-title">Device &amp; Workspace</h3>
 
-        <hr class="divider" />
+          <div class="theme-row">
+            <span class="field-label">Device role</span>
+            <div class="theme-pills" role="radiogroup" aria-label="Device role">
+              <button class="role-pill" type="button" data-role="controller">Controller</button>
+              <button class="role-pill" type="button" data-role="node">Node</button>
+            </div>
+          </div>
 
-        <div class="theme-row">
-          <span class="field-label">Updates <span id="update-version-label" class="field-label-tag"></span></span>
-          <div class="theme-pills" role="radiogroup" aria-label="Update channel">
-            <button class="update-channel-pill" type="button" data-channel="stable">Stable</button>
-            <button class="update-channel-pill" type="button" data-channel="experimental">Experimental</button>
+          <label id="opt-tailnet-row" class="switch-row">
+            <span>Allow Tailscale Controller access (<code>tailscale whois</code>)</span>
+            <input id="opt-tailnet-access" type="checkbox" />
+          </label>
+
+          <label class="switch-row">
+            <span>Include global <code>~/.agents/skills</code></span>
+            <input id="opt-global-skills" type="checkbox" />
+          </label>
+
+          <label class="switch-row">
+            <span>Remember Jailed / Full PC per workspace</span>
+            <input id="opt-remember-boundary" type="checkbox" />
+          </label>
+        </section>
+
+        <section class="settings-group" aria-label="Appearance and updates">
+          <h3 class="settings-group-title">Appearance &amp; Updates</h3>
+
+          <div class="theme-row">
+            <span class="field-label">Appearance</span>
+            <div class="theme-pills" role="radiogroup" aria-label="Appearance theme">
+              <button class="theme-pill" type="button" data-theme="system">System</button>
+              <button class="theme-pill" type="button" data-theme="light">Light</button>
+              <button class="theme-pill" type="button" data-theme="dark">Dark</button>
+            </div>
           </div>
-        </div>
-        <div class="update-status-block">
-          <span id="update-status-text" class="dialog-sub"></span>
-          <div class="update-actions-row">
-            <button id="update-check-btn" class="tonal-btn" type="button">Check for updates</button>
-            <button id="update-apply-btn" class="primary-cta compact-cta" type="button" hidden>Update now</button>
+
+          <div class="theme-row">
+            <span class="field-label">Interface style</span>
+            <div class="theme-pills" role="radiogroup" aria-label="Interface style">
+              <button class="style-pill" type="button" data-ui-style="material">Material You</button>
+              <button class="style-pill" type="button" data-ui-style="swiss-cli">Swiss CLI</button>
+              <button class="style-pill" type="button" data-ui-style="powerline">Powerline</button>
+            </div>
           </div>
-        </div>
+
+          <div class="settings-subgroup">
+            <div class="theme-row">
+              <span class="field-label">Updates <span id="update-version-label" class="field-label-tag"></span></span>
+              <div class="theme-pills" role="radiogroup" aria-label="Update channel">
+                <button class="update-channel-pill" type="button" data-channel="stable">Stable</button>
+                <button class="update-channel-pill" type="button" data-channel="experimental">Experimental</button>
+              </div>
+            </div>
+            <div class="update-status-block">
+              <span id="update-status-text" class="dialog-sub"></span>
+              <div class="update-actions-row">
+                <button id="update-check-btn" class="tonal-btn" type="button">Check for updates</button>
+                <button id="update-apply-btn" class="primary-cta compact-cta" type="button" hidden>Update now</button>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
 
       <div class="dialog-footer">

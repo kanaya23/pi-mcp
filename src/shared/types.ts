@@ -212,6 +212,8 @@ export interface MediatorState {
   updateChannel: UpdateChannel;
   updateState: UpdateState;
   cloudflareTransfer: CloudflareTransferState;
+  tmpfilesTransferEnabled: boolean;
+  tmpfilesEncryptEnabled: boolean;
 }
 
 export interface PiMcpApi {
@@ -269,6 +271,8 @@ export interface PiMcpApi {
   stopShareSession(): Promise<MediatorState>;
   setPersistLanShare(enabled: boolean): Promise<MediatorState>;
   setCloudflareTransfer(enabled: boolean): Promise<MediatorState>;
+  setTmpfilesTransfer(enabled: boolean): Promise<MediatorState>;
+  setTmpfilesEncrypt(enabled: boolean): Promise<MediatorState>;
   setUpdateChannel(channel: UpdateChannel): Promise<MediatorState>;
   checkForUpdates(): Promise<MediatorState>;
   applyUpdate(): Promise<MediatorState>;
