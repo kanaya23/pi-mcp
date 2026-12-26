@@ -44,6 +44,7 @@ export interface MediatorConfigOptions {
   trustedControllerLogins?: string[];
   activeDeviceId?: string;
   persistLanShare?: boolean;
+  cloudflareTransferEnabled?: boolean;
   updateChannel?: UpdateChannel;
 }
 
@@ -79,6 +80,7 @@ interface StoredPrefs {
   trustedControllerLogins?: string[];
   activeDeviceId?: string;
   persistLanShare?: boolean;
+  cloudflareTransferEnabled?: boolean;
   updateChannel?: UpdateChannel;
 }
 
@@ -160,6 +162,8 @@ export class Config {
   public persistLanShare = false;
   public persistentLanToken = "";
   public savedDevices: SavedPairedDevice[] = [];
+  public cloudflareTransferEnabled = false;
+  public mediaPublicUrl = "";
   public updateChannel: UpdateChannel = "experimental";
 
   private readonly _persistPrefs: boolean;
@@ -211,6 +215,7 @@ export class Config {
       : [];
     this.activeDeviceId = String(opts.activeDeviceId ?? prefs.activeDeviceId ?? "local").trim() || "local";
     this.persistLanShare = opts.persistLanShare ?? prefs.persistLanShare ?? false;
+    this.cloudflareTransferEnabled = opts.cloudflareTransferEnabled ?? prefs.cloudflareTransferEnabled ?? false;
     this.updateChannel = (opts.updateChannel ?? prefs.updateChannel) === "stable" ? "stable" : "experimental";
     this.rememberWorkspaceBoundary = prefs.rememberWorkspaceBoundary ?? true;
     this.workspaceBoundaries =
@@ -334,6 +339,7 @@ export class Config {
       trustedControllerLogins: this.trustedControllerLogins,
       activeDeviceId: this.activeDeviceId,
       persistLanShare: this.persistLanShare,
+      cloudflareTransferEnabled: this.cloudflareTransferEnabled,
       updateChannel: this.updateChannel,
     };
     atomicWriteJson(this.prefsPath, payload);
@@ -610,6 +616,14 @@ export class Config {
 
   public setUpdateChannel(channel: UpdateChannel): void {
     this.updateChannel = channel === "stable" ? "stable" : "experimental";
+    this._savePrefs();
+  }
+
+  public setCloudflareTransferEnabled(enabled: boolean): void {
+    this.cloudflareTransferEnabled = Boolean(enabled);
+    if (!this.cloudflareTransferEnabled) {
+      this.mediaPublicUrl = "";
+    }
     this._savePrefs();
   }
 }

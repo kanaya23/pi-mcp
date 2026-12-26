@@ -147,6 +147,8 @@ const el = {
   rearmEstablishBtn: document.getElementById("rearm-establish-btn") as HTMLButtonElement,
   optGlobalSkills: document.getElementById("opt-global-skills") as HTMLInputElement,
   optAutoFunnel: document.getElementById("opt-auto-funnel") as HTMLInputElement,
+  optCloudflareTransfer: document.getElementById("opt-cloudflare-transfer") as HTMLInputElement,
+  cfTransferStatus: document.getElementById("cf-transfer-status") as HTMLDivElement,
   ngrokSettingsBox: document.getElementById("ngrok-settings-box") as HTMLDivElement,
   ngrokLocalBadge: document.getElementById("ngrok-local-badge") as HTMLSpanElement,
   ngrokTokenInput: document.getElementById("ngrok-token-input") as HTMLInputElement,
@@ -837,7 +839,27 @@ function renderSettingsValues(state: MediatorState): void {
   el.toggleSecretsBtn.textContent = revealSecrets ? "Hide credentials" : "Reveal credentials";
   el.optGlobalSkills.checked = state.includeGlobalAgentsSkills;
   el.optAutoFunnel.checked = state.autoStartFunnel;
+  el.optCloudflareTransfer.checked = state.cloudflareTransfer.enabled;
   el.optRememberBoundary.checked = state.rememberWorkspaceBoundary;
+
+  const cf = state.cloudflareTransfer;
+  if (!cf.enabled || cf.status === "off") {
+    el.cfTransferStatus.hidden = true;
+    el.cfTransferStatus.textContent = "";
+    el.cfTransferStatus.className = "dialog-sub cf-transfer-status";
+  } else if (cf.status === "live") {
+    el.cfTransferStatus.hidden = false;
+    el.cfTransferStatus.textContent = `Live: ${cf.url}`;
+    el.cfTransferStatus.className = "dialog-sub cf-transfer-status is-live";
+  } else if (cf.status === "starting") {
+    el.cfTransferStatus.hidden = false;
+    el.cfTransferStatus.textContent = `Starting cloudflared tunnel (attempt #${cf.attempt})...`;
+    el.cfTransferStatus.className = "dialog-sub cf-transfer-status";
+  } else {
+    el.cfTransferStatus.hidden = false;
+    el.cfTransferStatus.textContent = `Retrying in ${cf.retryInSec}s (attempt #${cf.attempt}): ${cf.error}`;
+    el.cfTransferStatus.className = "dialog-sub cf-transfer-status is-warn";
+  }
 
   document.querySelectorAll<HTMLButtonElement>(".provider-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.provider === state.tunnelProvider);
@@ -1493,6 +1515,10 @@ el.optGlobalSkills.addEventListener("change", async () => {
 
 el.optAutoFunnel.addEventListener("change", async () => {
   render(await window.piMcp.setAutoStartFunnel(el.optAutoFunnel.checked));
+});
+
+el.optCloudflareTransfer.addEventListener("change", async () => {
+  render(await window.piMcp.setCloudflareTransfer(el.optCloudflareTransfer.checked));
 });
 
 el.optRememberBoundary.addEventListener("change", async () => {

@@ -93,6 +93,8 @@ const api: PiMcpApi = {
   stopShareSession: () => ipcRenderer.invoke("pi:stopShareSession") as Promise<MediatorState>,
   setPersistLanShare: (enabled: boolean) =>
     ipcRenderer.invoke("pi:setPersistLanShare", enabled) as Promise<MediatorState>,
+  setCloudflareTransfer: (enabled: boolean) =>
+    ipcRenderer.invoke("pi:setCloudflareTransfer", enabled) as Promise<MediatorState>,
   setUpdateChannel: (channel: UpdateChannel) =>
     ipcRenderer.invoke("pi:setUpdateChannel", channel) as Promise<MediatorState>,
   checkForUpdates: () => ipcRenderer.invoke("pi:checkForUpdates") as Promise<MediatorState>,

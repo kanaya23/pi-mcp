@@ -23,6 +23,7 @@ const MAX_EPHEMERAL_SHOTS = 16;
 const MAX_EPHEMERAL_SHOT_BYTES = 32 * 1024 * 1024;
 const MAX_EPHEMERAL_FILE_ITEMS = 8;
 const MAX_EPHEMERAL_FILE_BYTES = 500 * 1024 * 1024;
+const SHOT_STREAM_HIGH_WATER_MARK = 1024 * 1024; // 1 MB chunks for fast video streaming
 const SHOT_ROUTE_RE =
   /^\/shot\/([A-Za-z0-9_-]{20,64})\.(png|jpg|jpeg|webp|gif|bmp|mp4|webm|mov|mkv|avi|m4v)$/i;
 
@@ -36,6 +37,52 @@ interface EphemeralShot {
   filename: string;
   createdAt: number;
   expiresAt: number;
+  coveredRanges?: Array<[number, number]>;
+}
+
+export function parseByteRange(
+  rangeHeader: string | undefined,
+  totalSize: number,
+): { start: number; end: number } | "invalid" | null {
+  if (!rangeHeader || !rangeHeader.trim()) return null;
+  const m = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!m) return null;
+  const [, rawStart, rawEnd] = m;
+  if (!rawStart && !rawEnd) return "invalid";
+  if (totalSize <= 0) return "invalid";
+  if (!rawStart && rawEnd) {
+    const suffix = Number(rawEnd);
+    if (!Number.isFinite(suffix) || suffix <= 0) return "invalid";
+    const start = Math.max(0, totalSize - suffix);
+    return { start, end: totalSize - 1 };
+  }
+  const start = Number(rawStart);
+  const end = rawEnd ? Math.min(totalSize - 1, Number(rawEnd)) : totalSize - 1;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+    return "invalid";
+  }
+  return { start, end };
+}
+
+export function mergeByteRanges(
+  existing: Array<[number, number]>,
+  next: [number, number],
+): Array<[number, number]> {
+  const all = [...existing, next].sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of all) {
+    if (merged.length === 0 || s > merged[merged.length - 1][1] + 1) {
+      merged.push([s, e]);
+    } else if (e > merged[merged.length - 1][1]) {
+      merged[merged.length - 1][1] = e;
+    }
+  }
+  return merged;
+}
+
+export function isFullRangeCovered(ranges: Array<[number, number]>, totalSize: number): boolean {
+  if (totalSize <= 0) return true;
+  return ranges.length === 1 && ranges[0][0] === 0 && ranges[0][1] >= totalSize - 1;
 }
 
 interface NodeMediaRef {
@@ -509,6 +556,10 @@ export class PiMCPServer {
     }
   }
 
+  private _mediaBaseUrl(): string {
+    return (this.config.mediaPublicUrl || this.config.publicUrl || "").replace(/\/+$/, "");
+  }
+
   private _pruneExpiredShots(): void {
     const now = Date.now();
     for (const [tok, shot] of Array.from(this.ephemeralShots.entries())) {
@@ -559,7 +610,7 @@ export class PiMCPServer {
       expiresAt,
     });
     const relPath = `/shot/${token}.${ext}`;
-    const base = this.config.publicUrl.replace(/\/+$/, "");
+    const base = this._mediaBaseUrl();
     const url = base ? `${base}${relPath}` : "";
     return { token, filename, path: relPath, url, expiresAt };
   }
@@ -598,7 +649,7 @@ export class PiMCPServer {
       expiresAt,
     });
     const relPath = `/shot/${token}.${ext}`;
-    const base = this.config.publicUrl.replace(/\/+$/, "");
+    const base = this._mediaBaseUrl();
     const url = base ? `${base}${relPath}` : "";
     return { token, filename, path: relPath, url, expiresAt };
   }
@@ -622,7 +673,7 @@ export class PiMCPServer {
   }
 
   private _attachEphemeralShotUrls(result: Record<string, unknown>, isProxiedHop: boolean): void {
-    if (isProxiedHop || !this.config.publicUrl || result.isError) return;
+    if (isProxiedHop || !this._mediaBaseUrl() || result.isError) return;
     if (!Array.isArray(result.content)) return;
     const content = result.content as Array<Record<string, unknown>>;
     const links: string[] = [];
@@ -665,7 +716,7 @@ export class PiMCPServer {
       return;
     }
 
-    if (!this.config.publicUrl) {
+    if (!this._mediaBaseUrl()) {
       const firstText = result.content.find((b) => b.type === "text");
       if (firstText && firstText.type === "text") {
         firstText.text += "\nStart a public tunnel to generate a one-time HTTPS download URL for this video.";
@@ -695,7 +746,7 @@ export class PiMCPServer {
     if (!Array.isArray(resObj.content)) return;
     const content = resObj.content as Array<Record<string, unknown>>;
 
-    if (!this.config.publicUrl) {
+    if (!this._mediaBaseUrl()) {
       const firstText = content.find((b) => b && b.type === "text" && typeof b.text === "string");
       if (firstText) {
         firstText.text = `${String(firstText.text)}\nStart a public tunnel on the Controller to generate a one-time HTTPS download URL for this remote video.`;
@@ -749,21 +800,76 @@ export class PiMCPServer {
       });
       return;
     }
-    const contentLength = shot.data ? shot.data.length : shot.size;
+    const totalSize = shot.data ? shot.data.length : shot.size;
+    const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : undefined;
+    const parsedRange = req.method === "HEAD" ? null : parseByteRange(rangeHeader, totalSize);
+    if (parsedRange === "invalid") {
+      res.writeHead(416, {
+        ...this._corsHeaders(req),
+        "Content-Range": `bytes */${totalSize}`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store, private",
+      });
+      res.end();
+      return;
+    }
+
+    const isPartial = parsedRange !== null;
+    const start = isPartial ? parsedRange.start : 0;
+    const end = isPartial ? parsedRange.end : Math.max(0, totalSize - 1);
+    const sendLength = totalSize === 0 ? 0 : end - start + 1;
+    const status = isPartial ? 206 : 200;
+    const via = this.config.mediaPublicUrl ? "cloudflare-transfer" : "primary-tunnel";
+    const startedAt = Date.now();
+
     const headers: Record<string, string> = {
       ...this._corsHeaders(req),
       "Content-Type": shot.mimeType,
-      "Content-Length": String(contentLength),
+      "Content-Length": String(sendLength),
+      "Accept-Ranges": "bytes",
       "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${shot.filename}"`,
       "Cache-Control": "no-store, private",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
+      ...(isPartial ? { "Content-Range": `bytes ${start}-${end}/${totalSize}` } : {}),
     };
+
+    const recordTransfer = (burned: boolean, aborted: boolean) => {
+      const elapsedMs = Math.max(1, Date.now() - startedAt);
+      const mbps = Number((((sendLength * 8) / 1_000_000) / (elapsedMs / 1000)).toFixed(2));
+      this.recorder?.boundary("shot_transfer", {
+        method: req.method,
+        path: `/shot/${token}.${shot.ext}`,
+        status,
+        bytes: sendLength,
+        totalSize,
+        range: isPartial ? `${start}-${end}` : null,
+        elapsedMs,
+        mbps,
+        burned,
+        aborted,
+        via,
+      });
+    };
+
     if (consumeOnFinish) {
       res.once("finish", () => {
-        if (res.writableFinished && res.statusCode === 200) {
-          this._deleteEphemeralShot(token);
+        if (!res.writableFinished || (res.statusCode !== 200 && res.statusCode !== 206)) {
+          recordTransfer(false, true);
+          return;
         }
+        let burned = false;
+        if (!isPartial) {
+          this._deleteEphemeralShot(token);
+          burned = true;
+        } else {
+          shot.coveredRanges = mergeByteRanges(shot.coveredRanges ?? [], [start, end]);
+          if (isFullRangeCovered(shot.coveredRanges, totalSize)) {
+            this._deleteEphemeralShot(token);
+            burned = true;
+          }
+        }
+        recordTransfer(burned, false);
       });
     }
     if (req.method === "HEAD") {
@@ -777,15 +883,18 @@ export class PiMCPServer {
     }
     if (shot.data) {
       try {
-        res.writeHead(200, headers);
-        res.end(shot.data);
+        res.writeHead(status, headers);
+        res.end(isPartial ? shot.data.subarray(start, end + 1) : shot.data);
       } catch {
         // ignore socket close; leave shot intact if aborted before completion
       }
       return;
     }
     if (shot.filePath) {
-      const stream = fs.createReadStream(shot.filePath);
+      const streamOpts = isPartial
+        ? { start, end, highWaterMark: SHOT_STREAM_HIGH_WATER_MARK }
+        : { highWaterMark: SHOT_STREAM_HIGH_WATER_MARK };
+      const stream = fs.createReadStream(shot.filePath, streamOpts);
       stream.on("error", () => {
         if (!res.headersSent) {
           this._sendJson(req, res, 404, {
@@ -802,7 +911,7 @@ export class PiMCPServer {
         }
       });
       try {
-        res.writeHead(200, headers);
+        res.writeHead(status, headers);
         stream.pipe(res);
       } catch {
         stream.destroy();

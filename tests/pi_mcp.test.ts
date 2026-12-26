@@ -21,7 +21,13 @@ import {
   selectReleaseAsset,
 } from "../src/main/updater";
 import { ApprovalManager, detectDestructiveBash, evaluateToolCall } from "../src/main/security";
-import { formatTranscriptMarkdown, PiMCPServer } from "../src/main/server";
+import {
+  formatTranscriptMarkdown,
+  isFullRangeCovered,
+  mergeByteRanges,
+  parseByteRange,
+  PiMCPServer,
+} from "../src/main/server";
 import { SkillRegistry } from "../src/main/skills";
 import { parseTailscaleStatusPeers, parseTailscaleWhois, pickTailscaleIpv4 } from "../src/main/tailscale";
 import { getLinuxEnv, getWindowsEnv } from "../src/main/tools";
@@ -2392,6 +2398,106 @@ test("video read streams one-time /shot URL without base64, preserves source fil
   } finally {
     await ctrlServer.stop();
     await nodeServer.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Cloudflare Transfer routes images & videos over mediaPublicUrl and supports HTTP Range 206 with completion burn", async () => {
+  assert.deepEqual(parseByteRange("bytes=0-9", 100), { start: 0, end: 9 });
+  assert.deepEqual(parseByteRange("bytes=50-", 100), { start: 50, end: 99 });
+  assert.deepEqual(parseByteRange("bytes=-20", 100), { start: 80, end: 99 });
+  assert.equal(parseByteRange("bytes=200-300", 100), "invalid");
+  assert.deepEqual(mergeByteRanges([[0, 9]], [10, 19]), [[0, 19]]);
+  assert.equal(isFullRangeCovered([[0, 99]], 100), true);
+  assert.equal(isFullRangeCovered([[0, 49]], 100), false);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-cf-"));
+  const wsDir = path.join(tmpRoot, "ws");
+  const dataDir = path.join(tmpRoot, "data");
+  fs.mkdirSync(wsDir, { recursive: true });
+  const imgBuf = makeMinimalPng(8, 8);
+  const vidBuf = Buffer.alloc(1024, 0xcd);
+  fs.writeFileSync(path.join(wsDir, "pic.png"), imgBuf);
+  const vidPath = path.join(wsDir, "trace.mp4");
+  fs.writeFileSync(vidPath, vidBuf);
+
+  const cfg = new Config(
+    {
+      port: 0,
+      rootDir: wsDir,
+      dataDir,
+      role: "controller",
+      publicUrl: "https://funnel.example.ts.net",
+      securityMode: "turbo",
+    },
+    true,
+  );
+  // Persistence round-trip for cloudflareTransferEnabled
+  assert.equal(cfg.cloudflareTransferEnabled, false);
+  cfg.setCloudflareTransferEnabled(true);
+  const reloaded = new Config({ dataDir, rootDir: wsDir }, true);
+  assert.equal(reloaded.cloudflareTransferEnabled, true);
+
+  // Set live Cloudflare Transfer mediaPublicUrl
+  cfg.mediaPublicUrl = "https://fast-media.trycloudflare.com";
+  const srv = new PiMCPServer({
+    config: cfg,
+    skills: new SkillRegistry({ workspaceRoot: wsDir, includeGlobalAgentsSkills: false }),
+    approvals: new ApprovalManager(),
+  });
+
+  try {
+    const port = await srv.start();
+    await rpc(port, cfg.bearerToken, "tools/call", { name: "establish", arguments: {} });
+
+    // Image routes via mediaPublicUrl
+    const imgCall = await rpc(port, cfg.bearerToken, "tools/call", {
+      name: "read",
+      arguments: { path: "pic.png" },
+    });
+    const imgText = String((imgCall.json.result as { content: Array<{ text?: string }> }).content[0]?.text || "");
+    assert.match(imgText, /https:\/\/fast-media\.trycloudflare\.com\/shot\//);
+
+    // Video routes via mediaPublicUrl
+    const vidCall = await rpc(port, cfg.bearerToken, "tools/call", {
+      name: "read",
+      arguments: { path: "trace.mp4" },
+    });
+    const vidText = String((vidCall.json.result as { content: Array<{ text?: string }> }).content[0]?.text || "");
+    const vidMatch = vidText.match(/https:\/\/fast-media\.trycloudflare\.com(\/shot\/[A-Za-z0-9_-]+\.mp4)/);
+    assert.ok(vidMatch, `Expected trycloudflare URL in: ${vidText}`);
+
+    // Out-of-bounds range -> 416 without consuming
+    const badRange = await httpReq(port, "GET", vidMatch[1], undefined, { Range: "bytes=9999-10000" });
+    assert.equal(badRange.status, 416);
+
+    // Partial chunk 1 (first half) -> 206, link stays alive
+    const p1 = await httpReq(port, "GET", vidMatch[1], undefined, { Range: "bytes=0-511" });
+    assert.equal(p1.status, 206);
+    assert.equal(p1.headers["accept-ranges"], "bytes");
+    assert.equal(p1.headers["content-range"], "bytes 0-511/1024");
+    assert.equal(p1.body.length, 512);
+    assert.deepEqual(p1.body, vidBuf.subarray(0, 512));
+
+    // Partial chunk 2 (second half) -> 206, full file covered -> burns immediately
+    const p2 = await httpReq(port, "GET", vidMatch[1], undefined, { Range: "bytes=512-1023" });
+    assert.equal(p2.status, 206);
+    assert.equal(p2.body.length, 512);
+    assert.deepEqual(p2.body, vidBuf.subarray(512, 1024));
+
+    const afterBurn = await httpReq(port, "GET", vidMatch[1]);
+    assert.equal(afterBurn.status, 404);
+
+    // When mediaPublicUrl drops (e.g. retrying), falls back seamlessly to primary publicUrl
+    cfg.mediaPublicUrl = "";
+    const fallbackCall = await rpc(port, cfg.bearerToken, "tools/call", {
+      name: "read",
+      arguments: { path: "trace.mp4" },
+    });
+    const fallbackText = String((fallbackCall.json.result as { content: Array<{ text?: string }> }).content[0]?.text || "");
+    assert.match(fallbackText, /https:\/\/funnel\.example\.ts\.net\/shot\//);
+  } finally {
+    await srv.stop();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

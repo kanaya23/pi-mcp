@@ -8,6 +8,16 @@ export type SkillSource = "workspace" | "personal" | "plugin" | "global";
 export type DeviceRole = "controller" | "node";
 export type DeviceTransport = "local" | "tailscale" | "lan" | "cloudflare" | "ssh";
 export type UpdateChannel = "stable" | "experimental";
+export type CloudflareTransferStatus = "off" | "starting" | "live" | "retrying";
+
+export interface CloudflareTransferState {
+  enabled: boolean;
+  status: CloudflareTransferStatus;
+  url: string;
+  attempt: number;
+  retryInSec: number;
+  error: string;
+}
 export type UpdateStatus =
   | "idle"
   | "checking"
@@ -201,6 +211,7 @@ export interface MediatorState {
   appVersion: string;
   updateChannel: UpdateChannel;
   updateState: UpdateState;
+  cloudflareTransfer: CloudflareTransferState;
 }
 
 export interface PiMcpApi {
@@ -257,6 +268,7 @@ export interface PiMcpApi {
   startShareSession(transport: "lan" | "cloudflare"): Promise<MediatorState>;
   stopShareSession(): Promise<MediatorState>;
   setPersistLanShare(enabled: boolean): Promise<MediatorState>;
+  setCloudflareTransfer(enabled: boolean): Promise<MediatorState>;
   setUpdateChannel(channel: UpdateChannel): Promise<MediatorState>;
   checkForUpdates(): Promise<MediatorState>;
   applyUpdate(): Promise<MediatorState>;

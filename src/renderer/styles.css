@@ -604,6 +604,21 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   flex-shrink: 0;
 }
 
+.cf-transfer-status {
+  margin: -8px 0 2px;
+  font-size: 11.5px;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  word-break: break-all;
+}
+
+.cf-transfer-status.is-live {
+  color: var(--md-on-ok-container, #16a34a);
+}
+
+.cf-transfer-status.is-warn {
+  color: var(--md-on-warn-container, #d97706);
+}
+
 .pair-inline-bar {
   display: flex;
   flex-wrap: wrap;

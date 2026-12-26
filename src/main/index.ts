@@ -17,6 +17,7 @@ import path from "node:path";
 import type {
   ActiveTunnelProvider,
   ApprovalRequest,
+  CloudflareTransferState,
   DeviceRole,
   InstructionsConfig,
   MediatorState,
@@ -59,6 +60,17 @@ let tunnelError = "";
 let tailnetListenError = "";
 const installMode = detectInstallMode(app.isPackaged);
 let updateState: UpdateState = makeInitialUpdateState(app.getVersion(), "experimental", installMode);
+let cfTransferState: CloudflareTransferState = {
+  enabled: false,
+  status: "off",
+  url: "",
+  attempt: 0,
+  retryInSec: 0,
+  error: "",
+};
+let cfGen = 0;
+let cfRetryTimer: NodeJS.Timeout | null = null;
+let cfCountdownTimer: NodeJS.Timeout | null = null;
 let shareSession: ShareSessionState = {
   active: false,
   transport: "",
@@ -94,6 +106,7 @@ const mcpServer = new PiMCPServer({
 
 const tunnel = new TunnelManager(config.dataDir);
 const shareTunnel = new TunnelManager(config.dataDir);
+const mediaTunnel = new TunnelManager(config.dataDir);
 const tailscaleMgr = new TailscaleManager();
 
 function resolveAppIconPath(): string {
@@ -170,6 +183,7 @@ function buildState(): MediatorState {
     appVersion: app.getVersion(),
     updateChannel: config.updateChannel,
     updateState: { ...updateState },
+    cloudflareTransfer: { ...cfTransferState },
   };
 }
 
@@ -541,10 +555,134 @@ async function startShareSessionFlow(transport: "lan" | "cloudflare"): Promise<v
   }
 }
 
+function clearCfTimers(): void {
+  if (cfRetryTimer) {
+    clearTimeout(cfRetryTimer);
+    cfRetryTimer = null;
+  }
+  if (cfCountdownTimer) {
+    clearInterval(cfCountdownTimer);
+    cfCountdownTimer = null;
+  }
+}
+
+async function stopCloudflareTransfer(): Promise<void> {
+  cfGen += 1;
+  clearCfTimers();
+  config.mediaPublicUrl = "";
+  cfTransferState = {
+    enabled: false,
+    status: "off",
+    url: "",
+    attempt: 0,
+    retryInSec: 0,
+    error: "",
+  };
+  await mediaTunnel.stop().catch(() => undefined);
+}
+
+function scheduleCfRetry(gen: number, attempt: number, errorMsg: string): void {
+  if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) return;
+  clearCfTimers();
+  config.mediaPublicUrl = "";
+  const delays = [3, 5, 10, 15, 30];
+  const waitSec = delays[Math.min(Math.max(0, attempt - 1), delays.length - 1)];
+  cfTransferState = {
+    enabled: true,
+    status: "retrying",
+    url: "",
+    attempt,
+    retryInSec: waitSec,
+    error: errorMsg,
+  };
+  emitState();
+
+  cfCountdownTimer = setInterval(() => {
+    if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) {
+      clearCfTimers();
+      return;
+    }
+    if (cfTransferState.retryInSec > 1) {
+      cfTransferState = { ...cfTransferState, retryInSec: cfTransferState.retryInSec - 1 };
+      emitState();
+    }
+  }, 1_000);
+  cfCountdownTimer.unref?.();
+
+  cfRetryTimer = setTimeout(() => {
+    clearCfTimers();
+    if (gen === cfGen && !cleanupStarted && config.cloudflareTransferEnabled) {
+      void runCloudflareTransferAttempt(gen, attempt + 1);
+    }
+  }, waitSec * 1_000);
+  cfRetryTimer.unref?.();
+}
+
+async function runCloudflareTransferAttempt(gen: number, attempt: number): Promise<void> {
+  if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) return;
+  clearCfTimers();
+  config.mediaPublicUrl = "";
+  cfTransferState = {
+    enabled: true,
+    status: "starting",
+    url: "",
+    attempt,
+    retryInSec: 0,
+    error: "",
+  };
+  emitState();
+
+  try {
+    await mediaTunnel.stop().catch(() => undefined);
+    if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) return;
+    const res = await mediaTunnel.start(
+      config.port,
+      "cloudflare",
+      undefined,
+      (_prov, code) => {
+        if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) return;
+        scheduleCfRetry(gen, 1, `cloudflared exited unexpectedly (code ${code ?? "null"}).`);
+      },
+    );
+    if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) {
+      await mediaTunnel.stop().catch(() => undefined);
+      return;
+    }
+    if (!res.publicUrl) {
+      throw new Error("cloudflared did not return a public URL.");
+    }
+    config.mediaPublicUrl = res.publicUrl;
+    cfTransferState = {
+      enabled: true,
+      status: "live",
+      url: res.publicUrl,
+      attempt,
+      retryInSec: 0,
+      error: "",
+    };
+    emitState();
+  } catch (err) {
+    if (gen !== cfGen || cleanupStarted || !config.cloudflareTransferEnabled) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    scheduleCfRetry(gen, attempt, msg);
+  }
+}
+
+function startCloudflareTransferLoop(): void {
+  cfGen += 1;
+  const gen = cfGen;
+  void runCloudflareTransferAttempt(gen, 1);
+}
+
 async function shutdownAndQuit(): Promise<void> {
   if (cleanupStarted) return;
   cleanupStarted = true;
   isQuitting = true;
+  try {
+    await stopCloudflareTransfer();
+  } catch {
+    // ignore cleanup failure
+  }
   try {
     await stopShareSessionFlow();
   } catch {
@@ -920,6 +1058,18 @@ function registerIpcHandlers(): void {
     return buildState();
   });
 
+  ipcMain.handle("pi:setCloudflareTransfer", async (_e, enabled: boolean) => {
+    const next = Boolean(enabled);
+    config.setCloudflareTransferEnabled(next);
+    if (next) {
+      startCloudflareTransferLoop();
+    } else {
+      await stopCloudflareTransfer();
+    }
+    emitState();
+    return buildState();
+  });
+
   ipcMain.handle("pi:setUpdateChannel", async (_e, channel: UpdateChannel) => {
     config.setUpdateChannel(channel);
     updateState = { ...updateState, channel: config.updateChannel, status: "checking", error: "", message: "" };
@@ -1023,6 +1173,9 @@ if (!gotLock) {
 
     if (!NO_FUNNEL && config.autoStartFunnel) {
       void startFunnelFlow();
+    }
+    if (config.cloudflareTransferEnabled) {
+      startCloudflareTransferLoop();
     }
   });
 
