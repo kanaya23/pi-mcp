@@ -120,6 +120,7 @@ function buildState(): MediatorState {
     sessionAllowedDirs: mcpServer.listAllowedDirs(),
     pendingApprovals: approvals.listPending(),
     activities: mcpServer.listActivities(),
+    agents: mcpServer.listAgents(),
     connection: {
       mcpUrl,
       localUrl,
@@ -493,8 +494,14 @@ function registerIpcHandlers(): void {
   ipcMain.handle("pi:startFunnel", () => startFunnelFlow());
   ipcMain.handle("pi:stopFunnel", () => stopFunnelFlow());
 
-  ipcMain.handle("pi:newSession", () => {
-    mcpServer.resetSession();
+  ipcMain.handle("pi:newSession", (_e, agentId?: string) => {
+    mcpServer.resetSession(agentId ? String(agentId) : undefined);
+    emitState();
+    return buildState();
+  });
+
+  ipcMain.handle("pi:closeAgent", (_e, agentId: string) => {
+    mcpServer.closeAgent(String(agentId || ""));
     emitState();
     return buildState();
   });
@@ -577,8 +584,8 @@ function registerIpcHandlers(): void {
     return buildState();
   });
 
-  ipcMain.handle("pi:revokeAllowedDir", (_e, dir: string) => {
-    mcpServer.revokeAllowedDir(String(dir || ""));
+  ipcMain.handle("pi:revokeAllowedDir", (_e, dir: string, agentId?: string) => {
+    mcpServer.revokeAllowedDir(String(dir || ""), agentId ? String(agentId) : undefined);
     emitState();
     return buildState();
   });

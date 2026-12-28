@@ -374,6 +374,7 @@ export class ApprovalManager {
     summary: string,
     timeoutMs = 90_000,
     allowScopeDir?: string,
+    agentMeta?: { agentId?: string; agentName?: string },
   ): Promise<ApprovalDecision> {
     const id = crypto.randomBytes(8).toString("hex");
     const createdAt = Date.now();
@@ -385,6 +386,8 @@ export class ApprovalManager {
       summary,
       argsPreview: JSON.stringify(args, null, 2),
       allowScopeDir,
+      agentId: agentMeta?.agentId,
+      agentName: agentMeta?.agentName,
       createdAt,
       expiresAt: createdAt + timeoutMs,
     };

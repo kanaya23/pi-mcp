@@ -1624,3 +1624,114 @@ test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and pr
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
+
+test("co-work: agent IDs, bounce-back, folder isolation, task ownership, and closeAgent", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-cowork-"));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "pi-mcp-cowork-data-"));
+  const dirA = path.join(tmpRoot, "proj-a");
+  const dirB = path.join(tmpRoot, "proj-b");
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const cfg = new Config({ dataDir: tmpData, rootDir: tmpRoot, port: 0 }, true);
+  cfg.setUnrestricted(false);
+  cfg.setSecurityMode("turbo");
+  const skills = new SkillRegistry({ workspaceRoot: tmpRoot, includeGlobalAgentsSkills: false });
+  const approvals = new ApprovalManager();
+  const srv = new PiMCPServer({ config: cfg, skills, approvals });
+  const port = await srv.start();
+
+  const authHeaders = {
+    Authorization: `Bearer ${cfg.bearerToken}`,
+    "Content-Type": "application/json",
+  };
+
+  async function mcpCall(name: string, args: Record<string, unknown>, id = 1) {
+    const res = await httpReq(
+      port,
+      "POST",
+      "/mcp",
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+      authHeaders,
+    );
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body.toString("utf-8")) as {
+      result?: { isError?: boolean; content?: Array<{ type: string; text?: string }> };
+    };
+  }
+
+  try {
+    // Two agents establish with separate names & folders
+    const estA = await mcpCall("establish", { name: "refactoring", cwd: dirA }, 1);
+    const estB = await mcpCall("establish", { name: "ui-fixes", cwd: dirB }, 2);
+    const textA = estA.result?.content?.[0]?.text || "";
+    const textB = estB.result?.content?.[0]?.text || "";
+
+    const matchA = textA.match(/agent_id:\s*`(id-\d+)`/);
+    const matchB = textB.match(/agent_id:\s*`(id-\d+)`/);
+    assert.ok(matchA && matchB, "Expected both agents to receive id-XXXX");
+    const idA = matchA[1];
+    const idB = matchB[1];
+    assert.notEqual(idA, idB);
+
+    const agents = srv.listAgents();
+    assert.equal(agents.length, 2);
+    assert.equal(agents.find((a) => a.id === idA)?.name, "refactoring");
+    assert.equal(agents.find((a) => a.id === idB)?.name, "ui-fixes");
+
+    // Relative writes stay inside each agent's folder and bounce back agent_id
+    const wrA = await mcpCall("write", { path: "note.txt", content: "from-a", agent_id: idA }, 3);
+    const wrB = await mcpCall("write", { path: "note.txt", content: "from-b", agent_id: idB }, 4);
+    assert.equal(wrA.result?.isError, undefined);
+    assert.equal(wrB.result?.isError, undefined);
+    assert.match(wrA.result?.content?.[0]?.text || "", new RegExp(`\\[agent_id: ${idA}\\]`));
+    assert.match(wrB.result?.content?.[0]?.text || "", new RegExp(`\\[agent_id: ${idB}\\]`));
+    assert.equal(fs.readFileSync(path.join(dirA, "note.txt"), "utf-8"), "from-a");
+    assert.equal(fs.readFileSync(path.join(dirB, "note.txt"), "utf-8"), "from-b");
+
+    // Background task isolation: Agent A starts a task, Agent B cannot list or kill it
+    const bgCmd =
+      process.platform === "win32"
+        ? "Start-Sleep -Seconds 5"
+        : "sleep 5";
+    const bgA = await mcpCall("bash", { command: bgCmd, background: true, agent_id: idA }, 5);
+    const bgText = bgA.result?.content?.[0]?.text || "";
+    const taskMatch = bgText.match(/task_id=(task_[a-f0-9]+)/);
+    assert.ok(taskMatch, `Expected task_id in: ${bgText}`);
+    const taskIdA = taskMatch[1];
+
+    const listA = await mcpCall("task", { action: "list", agent_id: idA }, 6);
+    const listB = await mcpCall("task", { action: "list", agent_id: idB }, 7);
+    assert.match(listA.result?.content?.[0]?.text || "", new RegExp(taskIdA));
+    assert.doesNotMatch(listB.result?.content?.[0]?.text || "", new RegExp(taskIdA));
+
+    const listAll = await mcpCall("task", { action: "list", scope: "all", agent_id: idB }, 8);
+    assert.match(listAll.result?.content?.[0]?.text || "", new RegExp(taskIdA));
+
+    const crossKill = await mcpCall("task", { action: "kill", id: taskIdA, agent_id: idB }, 9);
+    assert.equal(crossKill.result?.isError, true);
+    assert.match(crossKill.result?.content?.[0]?.text || "", /belongs to another agent/i);
+
+    // Unknown agent_id is blocked
+    const unknownCall = await mcpCall("read", { path: "note.txt", agent_id: "id-0000" }, 10);
+    assert.equal(unknownCall.result?.isError, true);
+    assert.match(unknownCall.result?.content?.[0]?.text || "", /Unknown or closed agent_id/i);
+
+    // Closing Agent A kills its task and leaves Agent B intact
+    assert.equal(srv.closeAgent(idA), true);
+    assert.equal(srv.listAgents().length, 1);
+    const rdB = await mcpCall("read", { path: "note.txt", agent_id: idB }, 11);
+    assert.match(rdB.result?.content?.[0]?.text || "", /from-b/);
+    assert.match(rdB.result?.content?.[0]?.text || "", new RegExp(`\\[agent_id: ${idB}\\]`));
+  } finally {
+    await srv.stop();
+    await new Promise((r) => setTimeout(r, 200));
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+    fs.rmSync(tmpData, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});

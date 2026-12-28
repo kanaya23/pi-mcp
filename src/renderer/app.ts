@@ -1,5 +1,6 @@
 import type {
   ActivityEntry,
+  AgentSessionSummary,
   ApprovalRequest,
   InstructionSourceSummary,
   MediatorState,
@@ -55,6 +56,7 @@ const HOOK_PRESETS: Record<string, string> = {
 
 let currentState: MediatorState | null = null;
 let activeTab: "activity" | "skills" | "instructions" = "activity";
+let selectedAgentId: string | null = null;
 let revealSecrets = false;
 let skillFilter = "";
 let activityErrorsOnly = false;
@@ -85,6 +87,7 @@ const el = {
   approvalSection: document.getElementById("approval-section") as HTMLElement,
   tasksStrip: document.getElementById("tasks-strip") as HTMLElement,
   grantsStrip: document.getElementById("grants-strip") as HTMLElement,
+  agentTabsBar: document.getElementById("agent-tabs-bar") as HTMLElement,
   tabActivity: document.getElementById("tab-activity") as HTMLButtonElement,
   tabSkills: document.getElementById("tab-skills") as HTMLButtonElement,
   tabInstructions: document.getElementById("tab-instructions") as HTMLButtonElement,
@@ -304,6 +307,13 @@ function renderApprovals(approvals: ApprovalRequest[]): void {
     reason.className = "approval-reason";
     reason.textContent = `${req.toolName}: ${req.reason}`;
 
+    if (!selectedAgentId && (req.agentName || req.agentId)) {
+      const agBadge = document.createElement("span");
+      agBadge.className = "agent-badge";
+      agBadge.textContent = req.agentName || req.agentId || "";
+      agBadge.title = req.agentId || "";
+      titleGroup.append(agBadge);
+    }
     titleGroup.append(badge, reason);
 
     const timer = document.createElement("span");
@@ -402,6 +412,14 @@ function renderRunningTasks(tasks: RunningTaskSummary[]): void {
     tag.className = "act-tool";
     tag.textContent = t.id;
 
+    if (!selectedAgentId && (t.agentName || t.agentId)) {
+      const agBadge = document.createElement("span");
+      agBadge.className = "agent-badge";
+      agBadge.textContent = t.agentName || t.agentId || "";
+      agBadge.title = t.agentId || "";
+      info.appendChild(agBadge);
+    }
+
     const cmd = document.createElement("span");
     cmd.className = "task-pill-cmd";
     cmd.textContent = t.command;
@@ -458,7 +476,7 @@ function renderAllowedGrants(dirs: string[]): void {
     revokeBtn.setAttribute("aria-label", `Revoke folder access for ${dir}`);
     revokeBtn.textContent = "\u00d7";
     revokeBtn.addEventListener("click", async () => {
-      render(await window.piMcp.revokeAllowedDir(dir));
+      render(await window.piMcp.revokeAllowedDir(dir, selectedAgentId || undefined));
     });
 
     chip.append(label, revokeBtn);
@@ -505,7 +523,15 @@ function renderActivities(activities: ActivityEntry[], sessionEstablished: boole
     outcome.className = `outcome-badge outcome-${act.outcome}`;
     outcome.textContent = act.outcome;
 
-    summary.append(timeEl, toolEl, sumEl, outcome);
+    if (!selectedAgentId && (act.agentName || act.agentId)) {
+      const agBadge = document.createElement("span");
+      agBadge.className = "agent-badge";
+      agBadge.textContent = act.agentName || act.agentId || "";
+      agBadge.title = act.agentId || "";
+      summary.append(timeEl, agBadge, toolEl, sumEl, outcome);
+    } else {
+      summary.append(timeEl, toolEl, sumEl, outcome);
+    }
 
     const detailBody = document.createElement("div");
     detailBody.className = "activity-detail";
@@ -776,6 +802,81 @@ function renderSettingsValues(state: MediatorState): void {
   });
 }
 
+function renderAgentTabs(agents: AgentSessionSummary[]): void {
+  if (selectedAgentId && !agents.some((a) => a.id === selectedAgentId)) {
+    selectedAgentId = null;
+  }
+  if (agents.length === 0) {
+    el.agentTabsBar.hidden = true;
+    el.agentTabsBar.innerHTML = "";
+    return;
+  }
+  el.agentTabsBar.hidden = false;
+  el.agentTabsBar.innerHTML = "";
+
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = `agent-tab${selectedAgentId === null ? " active" : ""}`;
+  allBtn.textContent = `All (${agents.length})`;
+  allBtn.addEventListener("click", () => {
+    selectedAgentId = null;
+    if (currentState) render(currentState);
+  });
+  el.agentTabsBar.appendChild(allBtn);
+
+  for (const agent of agents) {
+    const tab = document.createElement("div");
+    tab.className = `agent-tab${selectedAgentId === agent.id ? " active" : ""}`;
+    tab.title = `${agent.id} · ${agent.cwd}`;
+    tab.setAttribute("role", "button");
+    tab.tabIndex = 0;
+
+    if (agent.pendingApprovalCount > 0) {
+      const dot = document.createElement("span");
+      dot.className = "agent-tab-dot";
+      dot.title = `${agent.pendingApprovalCount} approval(s) waiting`;
+      tab.appendChild(dot);
+    }
+
+    const label = document.createElement("span");
+    label.textContent = agent.name;
+    tab.appendChild(label);
+
+    if (agent.name !== agent.id) {
+      const idSpan = document.createElement("span");
+      idSpan.className = "agent-tab-id";
+      idSpan.textContent = agent.id;
+      tab.appendChild(idSpan);
+    }
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "agent-tab-close";
+    closeBtn.title = `Close ${agent.name}`;
+    closeBtn.setAttribute("aria-label", `Close agent ${agent.name}`);
+    closeBtn.textContent = "\u00d7";
+    closeBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (selectedAgentId === agent.id) selectedAgentId = null;
+      render(await window.piMcp.closeAgent(agent.id));
+    });
+    tab.appendChild(closeBtn);
+
+    tab.addEventListener("click", () => {
+      selectedAgentId = agent.id;
+      if (currentState) render(currentState);
+    });
+    tab.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        selectedAgentId = agent.id;
+        if (currentState) render(currentState);
+      }
+    });
+    el.agentTabsBar.appendChild(tab);
+  }
+}
+
 function render(state: MediatorState): void {
   currentState = state;
   document.documentElement.dataset.theme = state.resolvedDark ? "dark" : "light";
@@ -849,10 +950,26 @@ function render(state: MediatorState): void {
   });
   el.securitySummary.textContent = SECURITY_DESCRIPTIONS[state.securityMode];
 
-  renderApprovals(state.pendingApprovals);
-  renderRunningTasks(state.runningTasks);
+  renderAgentTabs(state.agents || []);
+  const scopedApprovals = selectedAgentId
+    ? state.pendingApprovals.filter((a) => a.agentId === selectedAgentId)
+    : state.pendingApprovals;
+  const scopedTasks = selectedAgentId
+    ? state.runningTasks.filter((t) => t.agentId === selectedAgentId)
+    : state.runningTasks;
+  const scopedActivities = selectedAgentId
+    ? state.activities.filter((a) => a.agentId === selectedAgentId)
+    : state.activities;
+  const selectedAgent = selectedAgentId
+    ? (state.agents || []).find((a) => a.id === selectedAgentId)
+    : undefined;
+  const scopedEstablished = selectedAgent ? selectedAgent.established : state.sessionEstablished;
+  el.newSessionBtn.textContent = selectedAgent ? "Reset Tab" : "New Session";
+
+  renderApprovals(scopedApprovals);
+  renderRunningTasks(scopedTasks);
   renderAllowedGrants(state.sessionAllowedDirs);
-  renderActivities(state.activities, state.sessionEstablished);
+  renderActivities(scopedActivities, scopedEstablished);
   renderSkills(state.skills, state.mutedSkills);
   renderInstructions(state);
   renderSettingsValues(state);
@@ -981,11 +1098,19 @@ el.tabInstructions.addEventListener("click", () => switchTab("instructions"));
 
 el.activityErrorsBtn.addEventListener("click", () => {
   activityErrorsOnly = !activityErrorsOnly;
-  if (currentState) renderActivities(currentState.activities, currentState.sessionEstablished);
+  if (currentState) {
+    const scopedActivities = selectedAgentId
+      ? currentState.activities.filter((a) => a.agentId === selectedAgentId)
+      : currentState.activities;
+    const selectedAgent = selectedAgentId
+      ? (currentState.agents || []).find((a) => a.id === selectedAgentId)
+      : undefined;
+    renderActivities(scopedActivities, selectedAgent ? selectedAgent.established : currentState.sessionEstablished);
+  }
 });
 
 el.newSessionBtn.addEventListener("click", async () => {
-  render(await window.piMcp.newSession());
+  render(await window.piMcp.newSession(selectedAgentId || undefined));
 });
 
 el.skillSearchInput.addEventListener("input", () => {
