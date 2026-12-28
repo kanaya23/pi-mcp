@@ -106,6 +106,8 @@ export interface ApprovalRequest {
   summary: string;
   argsPreview: string;
   allowScopeDir?: string;
+  agentId?: string;
+  agentName?: string;
   createdAt: number;
   expiresAt: number;
 }
@@ -130,6 +132,8 @@ export interface ActivityEntry {
   detail?: string;
   deviceId?: string;
   deviceName?: string;
+  agentId?: string;
+  agentName?: string;
 }
 
 export interface ConnectionInfo {
@@ -163,6 +167,21 @@ export interface RunningTaskSummary {
   shell: string;
   cwd: string;
   startedAt: number;
+  agentId?: string;
+  agentName?: string;
+}
+
+export interface AgentSessionSummary {
+  id: string;
+  name: string;
+  cwd: string;
+  established: boolean;
+  createdAt: number;
+  lastSeenAt: number;
+  allowedDirCount: number;
+  pendingApprovalCount: number;
+  runningTaskCount: number;
+  activityCount: number;
 }
 
 export interface MediatorState {
@@ -198,6 +217,7 @@ export interface MediatorState {
   sessionAllowedDirs: string[];
   pendingApprovals: ApprovalRequest[];
   activities: ActivityEntry[];
+  agents: AgentSessionSummary[];
   connection: ConnectionInfo;
   deviceId: string;
   role: DeviceRole;
@@ -233,7 +253,8 @@ export interface PiMcpApi {
   setUiStyle(style: UiStyle): Promise<MediatorState>;
   startFunnel(): Promise<MediatorState>;
   stopFunnel(): Promise<MediatorState>;
-  newSession(): Promise<MediatorState>;
+  newSession(agentId?: string): Promise<MediatorState>;
+  closeAgent(agentId: string): Promise<MediatorState>;
   exportTranscript(): Promise<{ ok: boolean; path?: string; count: number; error?: string }>;
   resolveApproval(
     id: string,
@@ -256,7 +277,7 @@ export interface PiMcpApi {
   removeInstructionFile(filePath: string): Promise<MediatorState>;
   previewEstablishPayload(): Promise<string>;
   killBackgroundTask(id: string): Promise<MediatorState>;
-  revokeAllowedDir(dir: string): Promise<MediatorState>;
+  revokeAllowedDir(dir: string, agentId?: string): Promise<MediatorState>;
   openFolder(dirPath: string): Promise<void>;
   openFile(filePath: string): Promise<void>;
   openLogsFolder(): Promise<void>;

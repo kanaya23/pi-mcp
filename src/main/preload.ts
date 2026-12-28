@@ -38,7 +38,10 @@ const api: PiMcpApi = {
   setUiStyle: (style: UiStyle) => ipcRenderer.invoke("pi:setUiStyle", style) as Promise<MediatorState>,
   startFunnel: () => ipcRenderer.invoke("pi:startFunnel") as Promise<MediatorState>,
   stopFunnel: () => ipcRenderer.invoke("pi:stopFunnel") as Promise<MediatorState>,
-  newSession: () => ipcRenderer.invoke("pi:newSession") as Promise<MediatorState>,
+  newSession: (agentId?: string) =>
+    ipcRenderer.invoke("pi:newSession", agentId) as Promise<MediatorState>,
+  closeAgent: (agentId: string) =>
+    ipcRenderer.invoke("pi:closeAgent", agentId) as Promise<MediatorState>,
   exportTranscript: () =>
     ipcRenderer.invoke("pi:exportTranscript") as Promise<{
       ok: boolean;
@@ -68,8 +71,8 @@ const api: PiMcpApi = {
   previewEstablishPayload: () => ipcRenderer.invoke("pi:previewEstablishPayload") as Promise<string>,
   killBackgroundTask: (id: string) =>
     ipcRenderer.invoke("pi:killBackgroundTask", id) as Promise<MediatorState>,
-  revokeAllowedDir: (dir: string) =>
-    ipcRenderer.invoke("pi:revokeAllowedDir", dir) as Promise<MediatorState>,
+  revokeAllowedDir: (dir: string, agentId?: string) =>
+    ipcRenderer.invoke("pi:revokeAllowedDir", dir, agentId) as Promise<MediatorState>,
   openFolder: (dirPath: string) => ipcRenderer.invoke("pi:openFolder", dirPath) as Promise<void>,
   openFile: (filePath: string) => ipcRenderer.invoke("pi:openFile", filePath) as Promise<void>,
   openLogsFolder: () => ipcRenderer.invoke("pi:openLogsFolder") as Promise<void>,

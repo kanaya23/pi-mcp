@@ -73,6 +73,9 @@ export interface ToolResult {
 
 export interface ToolContext {
   workspaceEpoch: number;
+  agentId?: string;
+  agentName?: string;
+  cwd?: string;
 }
 
 function isBinaryBuffer(buf: Buffer): boolean {
@@ -314,6 +317,8 @@ interface BackgroundTask {
   endedAt?: number;
   timeoutMs: number;
   autoBackgrounded?: boolean;
+  ownerAgentId?: string;
+  ownerAgentName?: string;
   kill: () => void;
   waitForFinish: (maxWaitMs: number) => Promise<boolean>;
 }
@@ -362,6 +367,8 @@ class BackgroundTaskManager {
     cwd: string;
     env: NodeJS.ProcessEnv;
     timeoutMs: number;
+    ownerAgentId?: string;
+    ownerAgentName?: string;
     onCleanup?: () => void;
   }): BackgroundTask {
     const id = `task_${crypto.randomBytes(4).toString("hex")}`;
@@ -402,6 +409,8 @@ class BackgroundTaskManager {
       stderr: "",
       startedAt: Date.now(),
       timeoutMs: opts.timeoutMs,
+      ownerAgentId: opts.ownerAgentId,
+      ownerAgentName: opts.ownerAgentName,
       kill: () => {
         if (task.status !== "running") return;
         task.status = "killed";
@@ -494,8 +503,18 @@ class BackgroundTaskManager {
     return this.tasks.get(id);
   }
 
-  public list(): BackgroundTask[] {
-    return Array.from(this.tasks.values()).sort((a, b) => b.startedAt - a.startedAt);
+  public list(ownerAgentId?: string): BackgroundTask[] {
+    const all = Array.from(this.tasks.values());
+    const filtered = ownerAgentId ? all.filter((t) => t.ownerAgentId === ownerAgentId) : all;
+    return filtered.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  public killByOwner(ownerAgentId: string): void {
+    for (const t of this.tasks.values()) {
+      if (t.status === "running" && t.ownerAgentId === ownerAgentId) {
+        t.kill();
+      }
+    }
   }
 
   public killAll(): void {
@@ -506,10 +525,14 @@ class BackgroundTaskManager {
     }
   }
 
-  public formatActiveAutoBackgroundNote(excludeId?: string): string {
+  public formatActiveAutoBackgroundNote(excludeId?: string, ownerAgentId?: string): string {
     const now = Date.now();
     const active = Array.from(this.tasks.values()).filter(
-      (t) => t.status === "running" && t.autoBackgrounded && t.id !== excludeId,
+      (t) =>
+        t.status === "running" &&
+        t.autoBackgrounded &&
+        t.id !== excludeId &&
+        (!ownerAgentId || t.ownerAgentId === ownerAgentId),
     );
     if (active.length === 0) return "";
     const parts = active.slice(0, 3).map((t) => {
@@ -738,9 +761,9 @@ export class PiToolset {
     this.tasks = new BackgroundTaskManager(onTasksChange);
   }
 
-  public listRunningTasks(): RunningTaskSummary[] {
+  public listRunningTasks(ownerAgentId?: string): RunningTaskSummary[] {
     return this.tasks
-      .list()
+      .list(ownerAgentId)
       .filter((t) => t.status === "running")
       .map((t) => ({
         id: t.id,
@@ -748,7 +771,13 @@ export class PiToolset {
         shell: t.shell,
         cwd: t.cwd,
         startedAt: t.startedAt,
+        agentId: t.ownerAgentId,
+        agentName: t.ownerAgentName,
       }));
+  }
+
+  public killTasksByOwner(ownerAgentId: string): void {
+    this.tasks.killByOwner(ownerAgentId);
   }
 
   public killTaskById(id: string): boolean {
@@ -797,7 +826,7 @@ export class PiToolset {
       {
         name: "establish",
         description:
-          "Initialize the Pi-MCP session. MUST be called first before any other tool; returns global Antigravity directives, workspace context, active security mode, and registered `/skill` CLI commands.",
+          "Initialize a Pi-MCP session (or start your own co-work tab/identity). MUST be called first before any other tool; returns your `agent_id`, global Antigravity directives, workspace context, active security mode, and registered `/skill` CLI commands.",
         annotations: {
           title: "Establish Session & Load AGY Context",
           readOnlyHint: true,
@@ -807,7 +836,20 @@ export class PiToolset {
         },
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: {
+            name: {
+              type: "string",
+              description: "Optional short friendly name for this agent session/tab (e.g. 'refactoring', 'ui-fixes').",
+            },
+            cwd: {
+              type: "string",
+              description: "Optional starting project folder for this agent session.",
+            },
+            agent_id: {
+              type: "string",
+              description: "Optional existing agent_id to refresh/re-establish.",
+            },
+          },
         },
       },
       {
@@ -1153,6 +1195,11 @@ export class PiToolset {
               minimum: 256,
               maximum: 40000,
             },
+            scope: {
+              type: "string",
+              enum: ["mine", "all"],
+              description: "For action='list', 'mine' shows only this agent's tasks (default), 'all' shows all agents' tasks.",
+            },
           },
           required: ["action"],
         },
@@ -1197,16 +1244,28 @@ export class PiToolset {
       },
     );
 
+    for (const tool of tools) {
+      if (tool.name === "establish") continue;
+      const schema = tool.inputSchema as { properties?: Record<string, unknown> } | undefined;
+      if (schema && schema.properties && !("agent_id" in schema.properties)) {
+        schema.properties.agent_id = {
+          type: "string",
+          description: "Your co-work agent ID returned by `establish` (e.g. 'id-1872'). Keeps your folder, tasks, permissions, and tab isolated.",
+        };
+      }
+    }
+
     return tools;
   }
 
-  public resolvePath(rawPath: string): string {
+  public resolvePath(rawPath: string, baseDir?: string): string {
+    const effectiveBase = baseDir || this.config.rootDir;
     const expanded = rawPath.startsWith("~")
       ? path.join(os.homedir(), rawPath.slice(1))
       : rawPath;
     const candidate = path.isAbsolute(expanded)
       ? path.resolve(expanded)
-      : path.resolve(this.config.rootDir, expanded);
+      : path.resolve(effectiveBase, expanded);
 
     if (!this.config.unrestricted) {
       const rootResolved = path.resolve(this.config.rootDir);
@@ -1226,44 +1285,67 @@ export class PiToolset {
     args: Record<string, unknown>,
     ctx: ToolContext,
   ): Promise<ToolResult> {
+    let result: ToolResult;
     try {
       switch (name) {
         case "establish":
           return this._toolEstablish(ctx);
         case "skill":
-          return this._toolSkill(args);
+          result = this._toolSkill(args);
+          break;
         case "read":
-          return this._toolRead(args);
+          result = this._toolRead(args, ctx);
+          break;
         case "find":
-          return await this._toolFind(args);
+          result = await this._toolFind(args, ctx);
+          break;
         case "grep":
-          return await this._toolGrep(args);
+          result = await this._toolGrep(args, ctx);
+          break;
         case "write":
           this._requireWritable();
-          return this._toolWrite(args);
+          result = this._toolWrite(args, ctx);
+          break;
         case "edit":
           this._requireWritable();
-          return this._toolEdit(args);
+          result = this._toolEdit(args, ctx);
+          break;
         case "bash":
           this._requireWritable();
-          return await this._toolBash(args);
+          result = await this._toolBash(args, ctx);
+          break;
         case "task":
-          return await this._toolTask(args);
+          result = await this._toolTask(args, ctx);
+          break;
         case "screenshot":
-          return await this._toolScreenshot(args);
+          result = await this._toolScreenshot(args, ctx);
+          break;
         default:
-          return {
+          result = {
             isError: true,
             content: [{ type: "text", text: `Unknown tool: ${name}` }],
           };
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      return {
+      result = {
         isError: true,
         content: [{ type: "text", text: `Error in \`${name}\`: ${msg}` }],
       };
     }
+
+    if (ctx.agentId) {
+      const tag = `\n[agent_id: ${ctx.agentId}]`;
+      const lastText = [...result.content].reverse().find((c): c is { type: "text"; text: string } => c.type === "text");
+      if (lastText) {
+        if (!lastText.text.includes(`[agent_id: ${ctx.agentId}]`)) {
+          lastText.text += tag;
+        }
+      } else {
+        result.content.push({ type: "text", text: `[agent_id: ${ctx.agentId}]` });
+      }
+    }
+    return result;
   }
 
   private _requireWritable(): void {
@@ -1274,7 +1356,18 @@ export class PiToolset {
 
   private _toolEstablish(ctx: ToolContext): ToolResult {
     const payload = this.previewEstablishPayload(ctx.workspaceEpoch);
-    return { content: [{ type: "text", text: payload }] };
+    if (!ctx.agentId) {
+      return { content: [{ type: "text", text: payload }] };
+    }
+    const header = [
+      "# Co-Work Session Ready",
+      `- agent_id: \`${ctx.agentId}\``,
+      `- name: ${ctx.agentName || ctx.agentId}`,
+      `- cwd: ${ctx.cwd || this.config.rootDir}`,
+      `- Include \`agent_id: "${ctx.agentId}"\` on every tool call so your folder, background tasks, permissions, and tab stay isolated from other agents.`,
+      "",
+    ].join("\n");
+    return { content: [{ type: "text", text: header + payload }] };
   }
 
   private _toolSkill(args: Record<string, unknown>): ToolResult {
@@ -1313,7 +1406,7 @@ export class PiToolset {
     };
   }
 
-  private _toolRead(args: Record<string, unknown>): ToolResult {
+  private _toolRead(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
     const rawPath = args.path;
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       const keys = Object.keys(args).filter((k) => k !== "offset" && k !== "limit");
@@ -1322,7 +1415,7 @@ export class PiToolset {
         `\`path\` is required for \`read\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
       );
     }
-    const target = this.resolvePath(rawPath);
+    const target = this.resolvePath(rawPath, ctx.cwd);
     if (!fs.existsSync(target)) {
       throw new Error(`File not found: ${target}`);
     }
@@ -1469,8 +1562,8 @@ export class PiToolset {
     return { content: [{ type: "text", text: `${body}${footer}` }] };
   }
 
-  private async _toolFind(args: Record<string, unknown>): Promise<ToolResult> {
-    const base = args.path ? this.resolvePath(String(args.path)) : this.config.rootDir;
+  private async _toolFind(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+    const base = args.path ? this.resolvePath(String(args.path), ctx.cwd) : ctx.cwd || this.config.rootDir;
     if (!fs.existsSync(base)) throw new Error(`Path not found: ${base}`);
     if (!fs.statSync(base).isDirectory()) throw new Error(`Not a directory: ${base}`);
 
@@ -1614,7 +1707,7 @@ export class PiToolset {
     return { content: [{ type: "text", text: `${body}${note}` }] };
   }
 
-  private async _toolGrep(args: Record<string, unknown>): Promise<ToolResult> {
+  private async _toolGrep(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
     const rawPattern = String(args.pattern ?? "");
     if (!rawPattern) throw new Error("`pattern` must not be empty.");
     const caseSensitive = Boolean(args.case_sensitive);
@@ -1626,7 +1719,7 @@ export class PiToolset {
       throw new Error(`Invalid regular expression: ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    const target = args.path ? this.resolvePath(String(args.path)) : this.config.rootDir;
+    const target = args.path ? this.resolvePath(String(args.path), ctx.cwd) : ctx.cwd || this.config.rootDir;
     if (!fs.existsSync(target)) throw new Error(`Path not found: ${target}`);
 
     const fileGlob = String(args.glob || "");
@@ -1748,7 +1841,7 @@ export class PiToolset {
     return { content: [{ type: "text", text: `${body}${note}` }] };
   }
 
-  private _toolWrite(args: Record<string, unknown>): ToolResult {
+  private _toolWrite(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
     const rawPath = args.path;
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       const keys = Object.keys(args).filter((k) => k !== "content");
@@ -1757,7 +1850,7 @@ export class PiToolset {
         `\`path\` is required for \`write\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
       );
     }
-    const target = this.resolvePath(rawPath);
+    const target = this.resolvePath(rawPath, ctx.cwd);
     let content = String(args.content ?? "");
     if (fs.existsSync(target) && fs.statSync(target).isFile()) {
       if (!content.includes("\r\n") && content.includes("\n")) {
@@ -1778,7 +1871,7 @@ export class PiToolset {
     };
   }
 
-  private _toolEdit(args: Record<string, unknown>): ToolResult {
+  private _toolEdit(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
     const rawPath = args.path;
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       const keys = Object.keys(args).filter((k) => k !== "oldText" && k !== "newText" && k !== "edits");
@@ -1787,7 +1880,7 @@ export class PiToolset {
         `\`path\` is required for \`edit\`${keys.length ? ` (received keys: ${keys.join(", ")})` : ""}.${hint}`,
       );
     }
-    const target = this.resolvePath(rawPath);
+    const target = this.resolvePath(rawPath, ctx.cwd);
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
       throw new Error(`File not found: ${target}`);
     }
@@ -2353,8 +2446,8 @@ export class PiToolset {
     return this._preparePowerShellSpawn(command);
   }
 
-  private async _toolBash(args: Record<string, unknown>): Promise<ToolResult> {
-    const cwd = args.cwd ? this.resolvePath(String(args.cwd)) : this.config.rootDir;
+  private async _toolBash(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+    const cwd = args.cwd ? this.resolvePath(String(args.cwd), ctx.cwd) : ctx.cwd || this.config.rootDir;
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
       throw new Error(`Working directory not found: ${cwd}`);
     }
@@ -2388,7 +2481,7 @@ export class PiToolset {
         }),
       );
       const anyErr = results.some((r) => r.isError);
-      const activeNote = this.tasks.formatActiveAutoBackgroundNote();
+      const activeNote = this.tasks.formatActiveAutoBackgroundNote(undefined, ctx.agentId);
       return {
         isError: anyErr,
         content: [{ type: "text", text: results.map((r) => r.block).join("\n\n---\n\n") + activeNote }],
@@ -2421,6 +2514,8 @@ export class PiToolset {
       cwd,
       env,
       timeoutMs,
+      ownerAgentId: ctx.agentId,
+      ownerAgentName: ctx.agentName,
       onCleanup: spawnSpec.cleanup,
     });
 
@@ -2497,6 +2592,8 @@ export class PiToolset {
           cwd,
           env,
           timeoutMs: remTimeout,
+          ownerAgentId: ctx.agentId,
+          ownerAgentName: ctx.agentName,
           onCleanup: fallbackSpec.cleanup,
         });
         const fbDone = await fbTask.waitForFinish(remWait);
@@ -2505,7 +2602,7 @@ export class PiToolset {
             fbTask.autoBackgrounded = true;
           }
           const elapsedSec = ((Date.now() - started) / 1000).toFixed(2);
-          const activeNote = this.tasks.formatActiveAutoBackgroundNote(fbTask.id);
+          const activeNote = this.tasks.formatActiveAutoBackgroundNote(fbTask.id, ctx.agentId);
           return {
             isError: false,
             content: [{ type: "text", text: this._formatRunningTaskText(fbTask, elapsedSec, 12_000) + activeNote }],
@@ -2530,7 +2627,7 @@ export class PiToolset {
             stderr: fbRes.stderr,
           });
           const formatted = this._formatSingleExecOutput(fbRes, elapsedSec, cwd, timeoutSec, fbTask.shell);
-          const activeNote = this.tasks.formatActiveAutoBackgroundNote();
+          const activeNote = this.tasks.formatActiveAutoBackgroundNote(undefined, ctx.agentId);
           return { isError: formatted.isError, content: [{ type: "text", text: formatted.text + activeNote }] };
         }
         if (psChainSeparatorErr) {
@@ -2557,26 +2654,38 @@ export class PiToolset {
       stderr: res.stderr,
     });
     const formatted = this._formatSingleExecOutput(res, elapsedSec, cwd, timeoutSec, task.shell);
-    const activeNote = this.tasks.formatActiveAutoBackgroundNote();
+    const activeNote = this.tasks.formatActiveAutoBackgroundNote(undefined, ctx.agentId);
     return {
       isError: formatted.isError,
       content: [{ type: "text", text: formatted.text + chainHintSuffix + activeNote }],
     };
   }
 
-  private async _toolTask(args: Record<string, unknown>): Promise<ToolResult> {
+  private async _toolTask(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
     const action = String(args.action ?? "list").toLowerCase();
     const tailBytes = Math.min(40_000, Math.max(256, Number(args.tail_bytes ?? 12_000) || 12_000));
 
     if (action === "list") {
-      const items = this.tasks.list();
+      const scope = String(args.scope ?? "mine").toLowerCase();
+      const filterOwner = scope === "all" ? undefined : ctx.agentId;
+      const items = this.tasks.list(filterOwner);
       if (items.length === 0) {
-        return { content: [{ type: "text", text: "No background tasks recorded yet." }] };
+        return {
+          content: [
+            {
+              type: "text",
+              text: filterOwner
+                ? `No background tasks recorded for ${filterOwner}.`
+                : "No background tasks recorded yet.",
+            },
+          ],
+        };
       }
       const lines = items.map((t) => {
         const elapsed = (((t.endedAt ?? Date.now()) - t.startedAt) / 1000).toFixed(1);
         const cmdPreview = t.command.replace(/\s+/g, " ").slice(0, 80);
-        return `${t.id} | status=${t.status} | exit=${t.exitCode ?? "-"} | ${elapsed}s | shell=${t.shell} | ${cmdPreview}`;
+        const ownerTag = t.ownerAgentId ? ` | agent=${t.ownerAgentId}` : "";
+        return `${t.id} | status=${t.status} | exit=${t.exitCode ?? "-"} | ${elapsed}s | shell=${t.shell}${ownerTag} | ${cmdPreview}`;
       });
       return { content: [{ type: "text", text: lines.join("\n") }] };
     }
@@ -2585,6 +2694,11 @@ export class PiToolset {
     if (!id) throw new Error("`id` is required for `task` status/wait/kill.");
     const task = this.tasks.get(id);
     if (!task) throw new Error(`Unknown task ID: ${id}`);
+    if (ctx.agentId && task.ownerAgentId && task.ownerAgentId !== ctx.agentId) {
+      throw new Error(
+        `Task '${id}' belongs to another agent (${task.ownerAgentId}), not '${ctx.agentId}'.`,
+      );
+    }
 
     if (action === "kill") {
       if (task.status === "running") {
@@ -2747,7 +2861,7 @@ export class PiToolset {
     }
   }
 
-  private async _toolScreenshot(args: Record<string, unknown>): Promise<ToolResult> {
+  private async _toolScreenshot(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
     const monitor = args.monitor === "primary" ? "primary" : "all";
     const maxDim = Math.min(3840, Math.max(320, Number(args.max_width ?? this.config.maxImageDim) || this.config.maxImageDim));
     const raw = await this.captureScreenBytes(monitor, maxDim);
@@ -2755,7 +2869,7 @@ export class PiToolset {
 
     let savedMsg = "";
     if (args.save_path) {
-      const savePath = this.resolvePath(String(args.save_path));
+      const savePath = this.resolvePath(String(args.save_path), ctx.cwd);
       const saveDir = path.dirname(savePath);
       if (saveDir && !fs.existsSync(saveDir)) {
         fs.mkdirSync(saveDir, { recursive: true });

@@ -4,7 +4,7 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
-import type { ActivityEntry, ActivityOutcome } from "../shared/types";
+import type { ActivityEntry, ActivityOutcome, AgentSessionSummary } from "../shared/types";
 import { decodePairingPayload } from "../shared/pairing";
 import { Config } from "./config";
 import { DeviceRegistry, getPackageVersion, probeDeviceHealth, proxyMcpRpc, renderPairPageHtml } from "./devices";
@@ -20,6 +20,18 @@ import {
   uploadFileToTmpfiles,
 } from "./tmpfiles";
 import { PiToolset, type MediaFileRef, type ToolResult } from "./tools";
+
+interface AgentSession {
+  id: string;
+  name: string;
+  sessionId?: string;
+  cwd: string;
+  established: boolean;
+  allowedDirs: Set<string>;
+  createdFiles: Set<string>;
+  createdAt: number;
+  lastSeenAt: number;
+}
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const SERVER_VERSION = getPackageVersion();
@@ -280,7 +292,10 @@ export class PiMCPServer {
   public sessionEstablished = false;
   public readonly recorder?: FlightRecorder;
   private readonly sessions = new Set<string>();
+  private readonly agents = new Map<string, AgentSession>();
+  private readonly sessionDefaultAgent = new Map<string, string>();
   private readonly sseStreams = new Set<http.ServerResponse>();
+  private readonly sseStreamsBySession = new Map<string, Set<http.ServerResponse>>();
   private readonly sessionAllowedDirs = new Set<string>();
   private readonly sessionCreatedFiles = new Set<string>();
   private readonly activities: ActivityEntry[] = [];
@@ -360,6 +375,7 @@ export class PiMCPServer {
     this.toolset.killAllTasks();
     this.approvals.cancelAll("Pi-MCP Mediator stopped.");
     this.sseStreams.clear();
+    this.sseStreamsBySession.clear();
     for (const tok of Array.from(this.ephemeralShots.keys())) {
       this._deleteEphemeralShot(tok);
     }
@@ -494,35 +510,181 @@ export class PiMCPServer {
     this.sessionEstablished = false;
     this.sessionAllowedDirs.clear();
     this.sessionCreatedFiles.clear();
+    for (const agent of this.agents.values()) {
+      agent.established = false;
+      agent.allowedDirs.clear();
+      agent.createdFiles.clear();
+      agent.cwd = this.config.rootDir;
+    }
     return this.workspaceEpoch;
   }
 
-  public resetSession(): number {
+  public resetSession(agentId?: string): number {
+    if (agentId && this.agents.has(agentId)) {
+      const agent = this.agents.get(agentId)!;
+      agent.established = false;
+      agent.allowedDirs.clear();
+      agent.createdFiles.clear();
+      agent.lastSeenAt = Date.now();
+      this.toolset.killTasksByOwner(agentId);
+      for (let i = this.activities.length - 1; i >= 0; i -= 1) {
+        if (this.activities[i].agentId === agentId) {
+          this.activities.splice(i, 1);
+        }
+      }
+      this.sessionEstablished = Array.from(this.agents.values()).some((a) => a.established);
+      this.onActivityChange?.();
+      return this.workspaceEpoch;
+    }
     this.workspaceEpoch += 1;
     this.sessionEstablished = false;
     this.deviceRegistry.clearAllEstablished();
     this.sessionAllowedDirs.clear();
     this.sessionCreatedFiles.clear();
+    this.agents.clear();
+    this.sessionDefaultAgent.clear();
+    this.toolset.killAllTasks();
     this.activities.length = 0;
     this.onActivityChange?.();
     return this.workspaceEpoch;
+  }
+
+  public closeAgent(agentId: string): boolean {
+    const agent = this.agents.get(agentId);
+    if (!agent) return false;
+    this.toolset.killTasksByOwner(agentId);
+    this.agents.delete(agentId);
+    for (const [sid, aid] of this.sessionDefaultAgent.entries()) {
+      if (aid === agentId) this.sessionDefaultAgent.delete(sid);
+    }
+    this.sessionEstablished = Array.from(this.agents.values()).some((a) => a.established);
+    this.onActivityChange?.();
+    return true;
+  }
+
+  public listAgents(): AgentSessionSummary[] {
+    const pending = this.approvals.listPending();
+    const running = this.toolset.listRunningTasks();
+    return Array.from(this.agents.values())
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        cwd: a.cwd,
+        established: a.established,
+        createdAt: a.createdAt,
+        lastSeenAt: a.lastSeenAt,
+        allowedDirCount: a.allowedDirs.size,
+        pendingApprovalCount: pending.filter((p) => p.agentId === a.id).length,
+        runningTaskCount: running.filter((t) => t.agentId === a.id).length,
+        activityCount: this.activities.filter((act) => act.agentId === a.id).length,
+      }));
+  }
+
+  private _mintAgentId(): string {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const num = crypto.randomInt(1000, 10000);
+      const id = `id-${num}`;
+      if (!this.agents.has(id)) return id;
+    }
+    return `id-${crypto.randomInt(10000, 100000)}`;
+  }
+
+  private _sanitizeAgentName(raw: unknown, fallbackId: string): string {
+    const clean = String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .trim()
+      .slice(0, 40);
+    return clean || fallbackId;
+  }
+
+  private _getOrCreateAgentForEstablish(
+    args: Record<string, unknown>,
+    transportSid: string,
+  ): AgentSession {
+    const now = Date.now();
+    const reqId = typeof args.agent_id === "string" ? args.agent_id.trim() : "";
+    const existing = reqId ? this.agents.get(reqId) : undefined;
+    const rawCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
+    let resolvedCwd = existing?.cwd || this.config.rootDir;
+    if (rawCwd) {
+      try {
+        resolvedCwd = this.toolset.resolvePath(rawCwd, existing?.cwd || this.config.rootDir);
+      } catch {
+        resolvedCwd = this.config.rootDir;
+      }
+    }
+
+    if (existing) {
+      if (args.name || args.label) {
+        existing.name = this._sanitizeAgentName(args.name ?? args.label, existing.id);
+      }
+      existing.cwd = resolvedCwd;
+      existing.established = true;
+      existing.lastSeenAt = now;
+      if (transportSid) {
+        existing.sessionId = transportSid;
+        this.sessionDefaultAgent.set(transportSid, existing.id);
+      }
+      this.onActivityChange?.();
+      return existing;
+    }
+
+    const id = this._mintAgentId();
+    const name = this._sanitizeAgentName(args.name ?? args.label, id);
+    const agent: AgentSession = {
+      id,
+      name,
+      sessionId: transportSid || undefined,
+      cwd: resolvedCwd,
+      established: true,
+      allowedDirs: new Set<string>(),
+      createdFiles: new Set<string>(),
+      createdAt: now,
+      lastSeenAt: now,
+    };
+    this.agents.set(id, agent);
+    if (transportSid) {
+      this.sessionDefaultAgent.set(transportSid, id);
+    }
+    this.onActivityChange?.();
+    return agent;
   }
 
   public listActivities(): ActivityEntry[] {
     return [...this.activities];
   }
 
-  public listAllowedDirs(): string[] {
-    return Array.from(this.sessionAllowedDirs).sort();
+  public listAllowedDirs(agentId?: string): string[] {
+    if (agentId) {
+      const agent = this.agents.get(agentId);
+      return agent ? Array.from(agent.allowedDirs).sort() : [];
+    }
+    const combined = new Set<string>(this.sessionAllowedDirs);
+    for (const agent of this.agents.values()) {
+      for (const d of agent.allowedDirs) combined.add(d);
+    }
+    return Array.from(combined).sort();
   }
 
-  public revokeAllowedDir(dir: string): void {
+  public revokeAllowedDir(dir: string, agentId?: string): void {
     const resolved = path.resolve(dir);
     const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
-    for (const existing of Array.from(this.sessionAllowedDirs)) {
-      const ek = process.platform === "win32" ? existing.toLowerCase() : existing;
-      if (ek === key) {
-        this.sessionAllowedDirs.delete(existing);
+    const revokeFrom = (set: Set<string>) => {
+      for (const existing of Array.from(set)) {
+        const ek = process.platform === "win32" ? existing.toLowerCase() : existing;
+        if (ek === key) {
+          set.delete(existing);
+        }
+      }
+    };
+    if (agentId) {
+      const agent = this.agents.get(agentId);
+      if (agent) revokeFrom(agent.allowedDirs);
+    } else {
+      revokeFrom(this.sessionAllowedDirs);
+      for (const agent of this.agents.values()) {
+        revokeFrom(agent.allowedDirs);
       }
     }
     this.onActivityChange?.();
@@ -1188,6 +1350,7 @@ export class PiMCPServer {
           security_mode: this.config.securityMode,
           unrestricted: this.config.unrestricted,
           workspace_epoch: this.workspaceEpoch,
+          active_agents: this.agents.size,
           tools: this.toolset.listTools().map((t) => t.name),
           skills: this.skills.listSkills().map((s) => s.name),
         });
@@ -1242,11 +1405,21 @@ export class PiMCPServer {
           Connection: "keep-alive",
         });
         res.write(": connected\n\n");
+        const sseSid = String(req.headers["mcp-session-id"] || "").trim();
         this.sseStreams.add(res);
+        if (sseSid) {
+          let set = this.sseStreamsBySession.get(sseSid);
+          if (!set) {
+            set = new Set<http.ServerResponse>();
+            this.sseStreamsBySession.set(sseSid, set);
+          }
+          set.add(res);
+        }
         const ping = setInterval(() => {
           if (res.destroyed || res.writableEnded) {
             clearInterval(ping);
             this.sseStreams.delete(res);
+            if (sseSid) this.sseStreamsBySession.get(sseSid)?.delete(res);
             return;
           }
           try {
@@ -1254,12 +1427,20 @@ export class PiMCPServer {
           } catch {
             clearInterval(ping);
             this.sseStreams.delete(res);
+            if (sseSid) this.sseStreamsBySession.get(sseSid)?.delete(res);
           }
         }, 15_000);
         ping.unref();
         const cleanupSse = () => {
           clearInterval(ping);
           this.sseStreams.delete(res);
+          if (sseSid) {
+            const set = this.sseStreamsBySession.get(sseSid);
+            if (set) {
+              set.delete(res);
+              if (set.size === 0) this.sseStreamsBySession.delete(sseSid);
+            }
+          }
         };
         req.on("close", cleanupSse);
         res.on("close", cleanupSse);
@@ -1469,9 +1650,11 @@ export class PiMCPServer {
       return;
     }
 
+    const transportSid = String(req.headers["mcp-session-id"] || "").trim();
+
     if (Array.isArray(payload)) {
       const results = await Promise.all(
-        payload.map((item) => this._dispatchRpc(item as Record<string, unknown>, isProxiedHop)),
+        payload.map((item) => this._dispatchRpc(item as Record<string, unknown>, isProxiedHop, transportSid)),
       );
       const responses: unknown[] = [];
       const extraHeaders: Record<string, string> = {};
@@ -1500,7 +1683,11 @@ export class PiMCPServer {
       return;
     }
 
-    const { response, headers } = await this._dispatchRpc(payload as Record<string, unknown>, isProxiedHop);
+    const { response, headers } = await this._dispatchRpc(
+      payload as Record<string, unknown>,
+      isProxiedHop,
+      transportSid,
+    );
     if (response === null) {
       this.recorder?.boundary("http_egress", { status: 202 });
       this._sendBytes(req, res, 202, Buffer.alloc(0), "text/plain", headers);
@@ -1513,6 +1700,7 @@ export class PiMCPServer {
   private async _dispatchRpc(
     rpc: Record<string, unknown>,
     isProxiedHop = false,
+    transportSid = "",
   ): Promise<{ response: Record<string, unknown> | null; headers: Record<string, string> }> {
     const method = String(rpc.method || "");
     const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<string, unknown>;
@@ -1696,14 +1884,60 @@ export class PiMCPServer {
         params.arguments && typeof params.arguments === "object"
           ? (params.arguments as Record<string, unknown>)
           : {};
+      const requestedAgentId =
+        typeof toolArgs.agent_id === "string" ? toolArgs.agent_id.trim() : "";
 
-      // Explicit Session Establish Gate: stays established once `establish` succeeds
-      // until New Session or workspace/boundary change resets `sessionEstablished`.
-      if (toolName !== "establish" && !this.sessionEstablished) {
+      let agent: AgentSession | undefined;
+      if (toolName === "establish") {
+        agent = this._getOrCreateAgentForEstablish(toolArgs, transportSid);
+      } else if (requestedAgentId) {
+        agent = this.agents.get(requestedAgentId);
+        if (!agent) {
+          const actId = crypto.randomBytes(6).toString("hex");
+          const msg =
+            `Unknown or closed agent_id '${requestedAgentId}'. ` +
+            "Call `establish` with `{}` (or `{ name: \"...\" }`) first to receive a valid `agent_id`.";
+          this._recordActivity({
+            id: actId,
+            timestamp: tsNow(),
+            toolName,
+            summary: summarizeArgs(toolName, toolArgs),
+            argsJson: JSON.stringify(toolArgs, null, 2),
+            outcome: "blocked",
+            durationMs: 0,
+            detail: `Unknown agent_id '${requestedAgentId}'.`,
+            agentId: requestedAgentId,
+          });
+          return {
+            response: isNotification
+              ? null
+              : {
+                  jsonrpc: "2.0",
+                  id: reqId,
+                  result: {
+                    isError: true,
+                    content: [{ type: "text", text: msg }],
+                  },
+                },
+            headers,
+          };
+        }
+      } else if (transportSid && this.sessionDefaultAgent.has(transportSid)) {
+        agent = this.agents.get(this.sessionDefaultAgent.get(transportSid)!);
+      } else if (this.agents.size === 1) {
+        agent = Array.from(this.agents.values())[0];
+      }
+
+      if (agent) {
+        agent.lastSeenAt = Date.now();
+      }
+
+      // Explicit Session Establish Gate: each agent/session must establish before calling other tools.
+      if (toolName !== "establish" && !(agent ? agent.established : this.sessionEstablished)) {
         const actId = crypto.randomBytes(6).toString("hex");
         const msg =
           `Session not established for current workspace (${this.config.rootDir}, epoch ${this.workspaceEpoch}). ` +
-          "Call `establish` with `{}` first to receive Antigravity global directives, workspace context, and registered `/skill` CLI commands before calling any other tool.";
+          "Call `establish` with `{}` first to receive your `agent_id`, Antigravity global directives, workspace context, and registered `/skill` CLI commands before calling any other tool.";
         this._recordActivity({
           id: actId,
           timestamp: tsNow(),
@@ -1713,6 +1947,8 @@ export class PiMCPServer {
           outcome: "blocked",
           durationMs: 0,
           detail: "Blocked until establish() runs for the current session.",
+          agentId: agent?.id,
+          agentName: agent?.name,
         });
         this.recorder?.trace("establish_gate_blocked", [toolName, toolArgs]);
         return {
@@ -1737,20 +1973,22 @@ export class PiMCPServer {
       const rawToken = meta?.progressToken;
       const progressToken =
         typeof rawToken === "string" || typeof rawToken === "number" ? rawToken : undefined;
-      const stopHeartbeat = this._startProgressHeartbeat(progressToken, toolName);
+      const stopHeartbeat = this._startProgressHeartbeat(progressToken, toolName, transportSid);
 
       let result: ToolResult;
       try {
         result =
           toolName === "parallel"
-            ? await this._executeParallelTool(toolArgs)
-            : await this._executeSingleGatedTool(toolName, toolArgs);
+            ? await this._executeParallelTool(toolArgs, agent)
+            : await this._executeSingleGatedTool(toolName, toolArgs, agent);
       } finally {
         stopHeartbeat();
       }
 
       if (toolName === "establish" && !result.isError) {
         this.sessionEstablished = true;
+        if (agent) agent.established = true;
+        this.onActivityChange?.();
       }
 
       await this._attachEphemeralShotUrls(result as unknown as Record<string, unknown>, isProxiedHop);
@@ -1858,13 +2096,18 @@ export class PiMCPServer {
   private _startProgressHeartbeat(
     progressToken: string | number | undefined,
     label: string,
+    transportSid = "",
   ): () => void {
     if (progressToken === undefined || progressToken === "") {
       return () => undefined;
     }
     let progress = 0;
     const timer = setInterval(() => {
-      if (this.sseStreams.size === 0) return;
+      const targetStreams =
+        transportSid && this.sseStreamsBySession.get(transportSid)?.size
+          ? this.sseStreamsBySession.get(transportSid)!
+          : this.sseStreams;
+      if (targetStreams.size === 0) return;
       progress += 1;
       const payload = JSON.stringify({
         jsonrpc: "2.0",
@@ -1876,14 +2119,16 @@ export class PiMCPServer {
         },
       });
       const frame = `event: message\ndata: ${payload}\n\n`;
-      for (const stream of this.sseStreams) {
+      for (const stream of targetStreams) {
         if (stream.destroyed || stream.writableEnded) {
+          targetStreams.delete(stream);
           this.sseStreams.delete(stream);
           continue;
         }
         try {
           stream.write(frame);
         } catch {
+          targetStreams.delete(stream);
           this.sseStreams.delete(stream);
         }
       }
@@ -1895,10 +2140,14 @@ export class PiMCPServer {
   private async _executeSingleGatedTool(
     toolName: string,
     toolArgs: Record<string, unknown>,
+    agent?: AgentSession,
   ): Promise<ToolResult> {
     const actId = crypto.randomBytes(6).toString("hex");
     const started = Date.now();
     const summary = summarizeArgs(toolName, toolArgs);
+    const effectiveRootDir = agent?.cwd || this.config.rootDir;
+    const effectiveAllowedDirs = agent?.allowedDirs || this.sessionAllowedDirs;
+    const effectiveCreatedFiles = agent?.createdFiles || this.sessionCreatedFiles;
 
     this._recordActivity({
       id: actId,
@@ -1909,17 +2158,20 @@ export class PiMCPServer {
       outcome: "pending",
       deviceId: "local",
       deviceName: "This PC",
+      agentId: agent?.id,
+      agentName: agent?.name,
     });
 
     const evaluation = evaluateToolCall(toolName, toolArgs, {
       securityMode: this.config.securityMode,
-      rootDir: this.config.rootDir,
+      rootDir: effectiveRootDir,
       unrestricted: this.config.unrestricted,
-      sessionAllowedDirs: this.sessionAllowedDirs,
-      sessionCreatedFiles: this.sessionCreatedFiles,
+      sessionAllowedDirs: effectiveAllowedDirs,
+      sessionCreatedFiles: effectiveCreatedFiles,
     });
     this.recorder?.boundary("security_gate", {
       toolName,
+      agentId: agent?.id,
       action: evaluation.action,
       riskLevel: evaluation.riskLevel,
       reason: evaluation.reason,
@@ -1935,6 +2187,7 @@ export class PiMCPServer {
         evaluation.summary || summary,
         90_000,
         evaluation.allowScopeDir,
+        agent ? { agentId: agent.id, agentName: agent.name } : undefined,
       );
       if (!decision.approved) {
         const reasonMsg = decision.note
@@ -1948,24 +2201,32 @@ export class PiMCPServer {
         this.recorder?.trace("tool_call", [toolName, toolArgs], "denied", reasonMsg);
         return {
           isError: true,
-          content: [{ type: "text", text: reasonMsg }],
+          content: [
+            {
+              type: "text",
+              text: agent ? `${reasonMsg}\n[agent_id: ${agent.id}]` : reasonMsg,
+            },
+          ],
         };
       }
       if (decision.allowScopeDir) {
-        this.sessionAllowedDirs.add(path.resolve(decision.allowScopeDir));
+        effectiveAllowedDirs.add(path.resolve(decision.allowScopeDir));
         this.onActivityChange?.();
       }
     }
 
     const result = await this.toolset.callTool(toolName, toolArgs, {
       workspaceEpoch: this.workspaceEpoch,
+      agentId: agent?.id,
+      agentName: agent?.name,
+      cwd: agent?.cwd,
     });
 
     if (toolName === "write" && !result.isError) {
       try {
-        const created = this.toolset.resolvePath(String(toolArgs.path ?? ""));
+        const created = this.toolset.resolvePath(String(toolArgs.path ?? ""), agent?.cwd);
         const key = process.platform === "win32" ? created.toLowerCase() : created;
-        this.sessionCreatedFiles.add(key);
+        effectiveCreatedFiles.add(key);
       } catch {
         // ignore path resolution failures
       }
@@ -1982,7 +2243,10 @@ export class PiMCPServer {
     return result;
   }
 
-  private async _executeParallelTool(args: Record<string, unknown>): Promise<ToolResult> {
+  private async _executeParallelTool(
+    args: Record<string, unknown>,
+    agent?: AgentSession,
+  ): Promise<ToolResult> {
     const rawCalls = Array.isArray(args.calls) ? args.calls : [];
     if (rawCalls.length === 0) {
       return {
@@ -2041,7 +2305,10 @@ export class PiMCPServer {
           continue;
         }
 
-        const res = await this._executeSingleGatedTool(childName, childArgs);
+        const childAgentId =
+          typeof childArgs.agent_id === "string" ? childArgs.agent_id.trim() : "";
+        const childAgent = childAgentId ? this.agents.get(childAgentId) || agent : agent;
+        const res = await this._executeSingleGatedTool(childName, childArgs, childAgent);
         results[idx] = {
           name: childName,
           elapsedMs: Date.now() - itemStart,
@@ -2081,7 +2348,8 @@ export class PiMCPServer {
       }
     }
 
-    outContent.unshift({ type: "text", text: textSections.join("\n\n---\n\n") });
+    const footer = agent ? `\n[agent_id: ${agent.id}]` : "";
+    outContent.unshift({ type: "text", text: textSections.join("\n\n---\n\n") + footer });
     return {
       isError: anyError,
       content: outContent,
