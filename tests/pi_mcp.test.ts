@@ -1634,11 +1634,13 @@ test("Portable tunnel manager: URL extraction, SSH discovery, local mode, and pr
     assert.equal(cfg2.ngrokDomain, "my-app.ngrok-free.app");
     assert.equal(cfg2.uiStyle, "material");
 
-    // uiStyle persists swiss-cli and powerline
+    // uiStyle persists swiss-cli, powerline, and linux-tui
     cfg.setUiStyle("swiss-cli");
     assert.equal(new Config({ dataDir: tmpData, port: 0 }, false).uiStyle, "swiss-cli");
     cfg.setUiStyle("powerline");
     assert.equal(new Config({ dataDir: tmpData, port: 0 }, false).uiStyle, "powerline");
+    cfg.setUiStyle("linux-tui");
+    assert.equal(new Config({ dataDir: tmpData, port: 0 }, false).uiStyle, "linux-tui");
 
     const tm = new TunnelManager(tmpData);
     const res = await tm.start(3847, "local");

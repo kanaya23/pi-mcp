@@ -1803,7 +1803,7 @@ export class PiMCPServer {
               .map((c) => (typeof c.text === "string" ? c.text : c.type === "image" ? "[image]" : ""))
               .filter(Boolean)
               .join("\n")
-              .slice(0, 8000);
+              .slice(0, 32000);
           }
           this._updateActivity(actId, {
             outcome: isErr ? "error" : "ok",
@@ -2233,13 +2233,16 @@ export class PiMCPServer {
     }
 
     const outcome: ActivityOutcome = result.isError ? "error" : "ok";
-    const firstText = result.content.find((c) => c.type === "text")?.text;
+    const fullText = result.content
+      .map((c) => (c.type === "text" && typeof c.text === "string" ? c.text : c.type === "image" ? "[image]" : ""))
+      .filter(Boolean)
+      .join("\n");
     this._updateActivity(actId, {
       outcome,
       durationMs: Date.now() - started,
-      detail: firstText ? firstText.slice(0, 600) : undefined,
+      detail: fullText ? fullText.slice(0, 32000) : undefined,
     });
-    this.recorder?.trace("tool_call", [toolName, toolArgs], outcome, result.isError ? firstText : undefined);
+    this.recorder?.trace("tool_call", [toolName, toolArgs], outcome, result.isError ? fullText : undefined);
     return result;
   }
 

@@ -1,6 +1,6 @@
 export type SecurityMode = "turbo" | "turbo-guarded" | "request-review";
 export type ThemeMode = "system" | "light" | "dark";
-export type UiStyle = "material" | "swiss-cli" | "powerline";
+export type UiStyle = "material" | "swiss-cli" | "powerline" | "linux-tui";
 export type TunnelState = "stopped" | "starting" | "live" | "stopping" | "error";
 export type TunnelProvider = "auto" | "ngrok" | "cloudflare" | "ssh" | "tailscale" | "local";
 export type ActiveTunnelProvider = "ngrok" | "cloudflare" | "ssh" | "tailscale" | "local" | "";

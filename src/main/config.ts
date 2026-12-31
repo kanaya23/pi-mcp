@@ -200,7 +200,7 @@ export class Config {
     this.tunnelProvider = validProviders.includes(candidateProvider) ? candidateProvider : "auto";
     this.ngrokDomain = sanitizeDomain(opts.ngrokDomain ?? process.env.NGROK_DOMAIN ?? prefs.ngrokDomain ?? "");
     this.theme = opts.theme ?? prefs.theme ?? "system";
-    const validUiStyles: UiStyle[] = ["material", "swiss-cli", "powerline"];
+    const validUiStyles: UiStyle[] = ["material", "swiss-cli", "powerline", "linux-tui"];
     const candidateUiStyle = opts.uiStyle ?? prefs.uiStyle ?? "material";
     this.uiStyle = validUiStyles.includes(candidateUiStyle) ? candidateUiStyle : "material";
     const candidateRole: DeviceRole =

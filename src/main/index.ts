@@ -811,7 +811,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("pi:setUiStyle", (_e, style: UiStyle) => {
-    const valid: UiStyle[] = ["material", "swiss-cli", "powerline"];
+    const valid: UiStyle[] = ["material", "swiss-cli", "powerline", "linux-tui"];
     config.setUiStyle(valid.includes(style) ? style : "material");
     emitState();
     return buildState();

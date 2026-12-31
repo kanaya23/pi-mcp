@@ -1310,11 +1310,14 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
 
 .theme-pills {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   border: 1px solid var(--md-outline-variant);
   border-radius: 9999px;
   overflow: hidden;
@@ -1450,9 +1453,10 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 .style-pill {
   border: none;
   background: transparent;
-  padding: 6px 11px;
+  padding: 6px 10px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   color: var(--md-on-surface-variant);
 }
@@ -2814,5 +2818,780 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
   color: var(--md-on-surface-variant);
   white-space: nowrap;
   flex-shrink: 0;
->>>>>>> 16d6246 (feat: add co-work multi-agent sessions, id bounce-back, and tabs UI)
 }
+
+/* ==========================================================================
+   Interface Style 5: Linux TUI (Minimal Debian / Ubuntu Terminal)
+   ========================================================================== */
+:root[data-ui-style="linux-tui"] {
+  color-scheme: dark;
+  --md-bg: #0E1012;
+  --md-surface-low: #14171A;
+  --md-surface: #14171A;
+  --md-surface-high: #1B1F24;
+  --md-outline: #323840;
+  --md-outline-variant: #23282E;
+  --md-on-surface: #D5D9DF;
+  --md-on-surface-variant: #7D8590;
+  --md-primary: #68D391;
+  --md-on-primary: #0E1012;
+  --md-primary-container: #1B1F24;
+  --md-on-primary-container: #F0F3F6;
+  --md-error: #F7768E;
+  --md-error-container: transparent;
+  --md-on-error-container: #F7768E;
+  --md-warn-container: transparent;
+  --md-on-warn-container: #E0AF68;
+  --md-ok-container: transparent;
+  --md-on-ok-container: #68D391;
+  --md-elevation: 0 12px 32px rgba(0, 0, 0, 0.72);
+  --lt-green: #68D391;
+  --lt-blue: #7AA2F7;
+  --lt-red: #F7768E;
+  --lt-amber: #E0AF68;
+  --lt-bright: #F0F3F6;
+}
+
+:root[data-ui-style="linux-tui"] body,
+:root[data-ui-style="linux-tui"] button,
+:root[data-ui-style="linux-tui"] input,
+:root[data-ui-style="linux-tui"] textarea,
+:root[data-ui-style="linux-tui"] select {
+  font-family: "Ubuntu Mono", "DejaVu Sans Mono", "JetBrains Mono", "Cascadia Mono", "Consolas", monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+
+:root[data-ui-style="linux-tui"] button:focus-visible,
+:root[data-ui-style="linux-tui"] input:focus-visible,
+:root[data-ui-style="linux-tui"] textarea:focus-visible {
+  outline: 1px solid var(--lt-green);
+  outline-offset: 2px;
+}
+
+:root[data-ui-style="linux-tui"] .app-shell {
+  padding: 0;
+  gap: 0;
+  max-width: none;
+  height: 100vh;
+}
+
+/* Strip all pill/card radii across Linux TUI */
+:root[data-ui-style="linux-tui"] .tonal-chip,
+:root[data-ui-style="linux-tui"] .outlined-chip,
+:root[data-ui-style="linux-tui"] .primary-cta,
+:root[data-ui-style="linux-tui"] .icon-btn,
+:root[data-ui-style="linux-tui"] .mini-icon-btn,
+:root[data-ui-style="linux-tui"] .tonal-btn,
+:root[data-ui-style="linux-tui"] .text-btn,
+:root[data-ui-style="linux-tui"] .danger-outlined-btn,
+:root[data-ui-style="linux-tui"] .compact-pill-btn,
+:root[data-ui-style="linux-tui"] .filter-chip,
+:root[data-ui-style="linux-tui"] .preset-chip,
+:root[data-ui-style="linux-tui"] .search-input,
+:root[data-ui-style="linux-tui"] .note-input,
+:root[data-ui-style="linux-tui"] .hook-textarea,
+:root[data-ui-style="linux-tui"] .mono-box,
+:root[data-ui-style="linux-tui"] .code-preview,
+:root[data-ui-style="linux-tui"] .popover-menu,
+:root[data-ui-style="linux-tui"] .popover-row,
+:root[data-ui-style="linux-tui"] .popover-item,
+:root[data-ui-style="linux-tui"] .m3-dialog,
+:root[data-ui-style="linux-tui"] .theme-pills,
+:root[data-ui-style="linux-tui"] .ngrok-settings-box,
+:root[data-ui-style="linux-tui"] .ngrok-input,
+:root[data-ui-style="linux-tui"] .live-url-bar,
+:root[data-ui-style="linux-tui"] .live-url-badge,
+:root[data-ui-style="linux-tui"] .error-banner,
+:root[data-ui-style="linux-tui"] .status-strip,
+:root[data-ui-style="linux-tui"] .task-pill-row,
+:root[data-ui-style="linux-tui"] .grants-strip,
+:root[data-ui-style="linux-tui"] .grant-chip,
+:root[data-ui-style="linux-tui"] .risk-tag,
+:root[data-ui-style="linux-tui"] .skill-source,
+:root[data-ui-style="linux-tui"] .count-tag,
+:root[data-ui-style="linux-tui"] .instr-block,
+:root[data-ui-style="linux-tui"] .directive-row,
+:root[data-ui-style="linux-tui"] .skill-code-view,
+:root[data-ui-style="linux-tui"] .active-device-banner,
+:root[data-ui-style="linux-tui"] .device-select,
+:root[data-ui-style="linux-tui"] .device-row,
+:root[data-ui-style="linux-tui"] .agent-tab,
+:root[data-ui-style="linux-tui"] .agent-badge,
+:root[data-ui-style="linux-tui"] .segmented-group,
+:root[data-ui-style="linux-tui"] .seg-btn,
+:root[data-ui-style="linux-tui"] .tab-btn,
+:root[data-ui-style="linux-tui"] .content-card,
+:root[data-ui-style="linux-tui"] .approval-card,
+:root[data-ui-style="linux-tui"] .settings-group {
+  border-radius: 0px;
+}
+
+/* Single calm 34px top bar */
+:root[data-ui-style="linux-tui"] .top-bar {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 16px;
+  background: #14171A;
+  border-bottom: 1px solid #23282E;
+  gap: 12px;
+  flex-wrap: nowrap;
+}
+
+:root[data-ui-style="linux-tui"] .brand-mark,
+:root[data-ui-style="linux-tui"] .tonal-chip svg,
+:root[data-ui-style="linux-tui"] .outlined-chip svg,
+:root[data-ui-style="linux-tui"] .seg-btn svg,
+:root[data-ui-style="linux-tui"] #settings-btn svg {
+  display: none;
+}
+
+:root[data-ui-style="linux-tui"] .app-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--lt-bright);
+  text-transform: lowercase;
+  white-space: nowrap;
+}
+
+:root[data-ui-style="linux-tui"] .toolbar-controls {
+  flex: 1;
+  min-width: 0;
+  gap: 10px;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+/* Workspace folder location sits right next to pi-mcp on the left */
+:root[data-ui-style="linux-tui"] .workspace-menu-wrap {
+  margin-right: auto;
+  min-width: 0;
+}
+
+:root[data-ui-style="linux-tui"] .tonal-chip {
+  height: 26px;
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  color: #7D8590;
+  font-size: 12.5px;
+  max-width: 360px;
+}
+
+:root[data-ui-style="linux-tui"] .tonal-chip:hover {
+  background: #1B1F24;
+  color: var(--lt-bright);
+}
+
+:root[data-ui-style="linux-tui"] #workspace-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-ui-style="linux-tui"] .popover-menu {
+  top: 30px;
+  left: 0;
+  right: auto;
+  background: #14171A;
+  border: 1px solid #23282E;
+  padding: 6px;
+  box-shadow: var(--md-elevation);
+}
+
+:root[data-ui-style="linux-tui"] .popover-row:hover,
+:root[data-ui-style="linux-tui"] .popover-row.is-active {
+  background: #1B1F24;
+}
+
+:root[data-ui-style="linux-tui"] .outlined-chip {
+  height: 26px;
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  color: #7D8590;
+  font-size: 12.5px;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="linux-tui"] .outlined-chip:hover {
+  background: #1B1F24;
+  color: var(--lt-bright);
+}
+
+:root[data-ui-style="linux-tui"] .outlined-chip.active-warn {
+  color: var(--lt-amber);
+}
+
+/* Pressable ASCII bracketed primary CTA: [start tunnel] / [stop tunnel] */
+:root[data-ui-style="linux-tui"] .top-bar .primary-cta {
+  height: 24px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  color: #D5D9DF;
+  font-size: 12.5px;
+  font-weight: 400;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="linux-tui"] .top-bar .primary-cta::before {
+  content: "[";
+  color: #7D8590;
+}
+
+:root[data-ui-style="linux-tui"] .top-bar .primary-cta::after {
+  content: "]";
+  color: #7D8590;
+}
+
+:root[data-ui-style="linux-tui"] .top-bar .primary-cta.is-live {
+  color: var(--lt-green);
+}
+
+:root[data-ui-style="linux-tui"] .top-bar .primary-cta:hover:not(:disabled) {
+  background: var(--lt-green);
+  color: #0E1012;
+}
+
+:root[data-ui-style="linux-tui"] .top-bar .primary-cta:hover:not(:disabled)::before,
+:root[data-ui-style="linux-tui"] .top-bar .primary-cta:hover:not(:disabled)::after {
+  color: #0E1012;
+}
+
+/* Text settings link in top bar */
+:root[data-ui-style="linux-tui"] #settings-btn {
+  width: auto;
+  height: 26px;
+  padding: 0 6px;
+  color: #7D8590;
+  font-size: 12.5px;
+}
+
+:root[data-ui-style="linux-tui"] #settings-btn::after {
+  content: "settings";
+}
+
+:root[data-ui-style="linux-tui"] #settings-btn:hover {
+  background: #1B1F24;
+  color: var(--lt-bright);
+}
+
+/* Slim inline security posture bar (no caption bloat) */
+:root[data-ui-style="linux-tui"] .security-section {
+  background: #0E1012;
+  border: none;
+  border-bottom: 1px solid #1C2026;
+  padding: 3px 20px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+:root[data-ui-style="linux-tui"] .security-caption {
+  display: none;
+}
+
+:root[data-ui-style="linux-tui"] .segmented-group {
+  border: none;
+  background: transparent;
+  width: auto;
+  gap: 6px;
+}
+
+:root[data-ui-style="linux-tui"] .seg-btn {
+  padding: 1px 4px;
+  font-size: 12px;
+  color: #7D8590;
+  background: transparent;
+  border: none;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="linux-tui"] .seg-btn:hover {
+  color: var(--lt-bright);
+  background: #1B1F24;
+}
+
+:root[data-ui-style="linux-tui"] .seg-btn[aria-checked="true"] {
+  background: transparent;
+  color: var(--lt-green);
+  font-weight: 700;
+}
+
+:root[data-ui-style="linux-tui"] .seg-btn[aria-checked="true"]::before {
+  content: "[";
+  color: #7D8590;
+}
+
+:root[data-ui-style="linux-tui"] .seg-btn[aria-checked="true"]::after {
+  content: "]";
+  color: #7D8590;
+}
+
+/* Quiet MOTD-style live endpoint line */
+:root[data-ui-style="linux-tui"] .live-url-bar {
+  margin: 0;
+  padding: 5px 20px 4px 20px;
+  background: #0E1012;
+  border: none;
+  font-size: 12px;
+  gap: 10px;
+}
+
+:root[data-ui-style="linux-tui"] .live-url-badge {
+  background: transparent;
+  color: #7D8590;
+  padding: 0;
+  font-size: 12px;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="linux-tui"] .live-url-code {
+  color: #D5D9DF;
+  font-size: 12px;
+}
+
+:root[data-ui-style="linux-tui"] .error-banner {
+  margin: 0;
+  padding: 6px 20px;
+  background: #1A1014;
+  border: none;
+  border-bottom: 1px solid var(--lt-red);
+  color: var(--lt-red);
+}
+
+:root[data-ui-style="linux-tui"] .status-strip,
+:root[data-ui-style="linux-tui"] .grants-strip,
+:root[data-ui-style="linux-tui"] .agent-tabs-bar {
+  margin: 0;
+  padding: 4px 20px;
+  background: #0E1012;
+  border-bottom: 1px solid #1C2026;
+}
+
+:root[data-ui-style="linux-tui"] .task-pill-row,
+:root[data-ui-style="linux-tui"] .grant-chip {
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  color: #7D8590;
+  font-size: 12px;
+}
+
+:root[data-ui-style="linux-tui"] .grant-chip {
+  color: var(--lt-amber);
+}
+
+:root[data-ui-style="linux-tui"] .agent-tab {
+  height: 22px;
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  color: #7D8590;
+  font-size: 12px;
+}
+
+:root[data-ui-style="linux-tui"] .agent-tab.active {
+  background: transparent;
+  color: var(--lt-green);
+  font-weight: 700;
+}
+
+/* Inline terminal-style approval prompt */
+:root[data-ui-style="linux-tui"] .approval-section {
+  margin: 0;
+  padding: 8px 20px;
+  background: #12110E;
+  border-bottom: 1px solid #23282E;
+}
+
+:root[data-ui-style="linux-tui"] .approval-card {
+  background: transparent;
+  border: none;
+  border-left: 2px solid var(--lt-amber);
+  box-shadow: none;
+  padding: 4px 12px;
+  gap: 6px;
+}
+
+:root[data-ui-style="linux-tui"] .progress-track {
+  display: none;
+}
+
+:root[data-ui-style="linux-tui"] .risk-tag {
+  background: transparent;
+  padding: 0;
+  color: var(--lt-amber);
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="linux-tui"] .code-preview {
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  color: var(--lt-bright);
+}
+
+/* Pressable ASCII bracket buttons across secondary controls */
+:root[data-ui-style="linux-tui"] .tonal-btn,
+:root[data-ui-style="linux-tui"] .danger-outlined-btn,
+:root[data-ui-style="linux-tui"] .compact-pill-btn,
+:root[data-ui-style="linux-tui"] .preset-chip,
+:root[data-ui-style="linux-tui"] .approval-actions .primary-cta,
+:root[data-ui-style="linux-tui"] .dialog-footer .primary-cta {
+  height: 24px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  color: #D5D9DF;
+  font-size: 12.5px;
+  font-weight: 400;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="linux-tui"] .tonal-btn::before,
+:root[data-ui-style="linux-tui"] .danger-outlined-btn::before,
+:root[data-ui-style="linux-tui"] .compact-pill-btn::before,
+:root[data-ui-style="linux-tui"] .preset-chip::before,
+:root[data-ui-style="linux-tui"] .approval-actions .primary-cta::before,
+:root[data-ui-style="linux-tui"] .dialog-footer .primary-cta::before {
+  content: "[";
+  color: #7D8590;
+}
+
+:root[data-ui-style="linux-tui"] .tonal-btn::after,
+:root[data-ui-style="linux-tui"] .danger-outlined-btn::after,
+:root[data-ui-style="linux-tui"] .compact-pill-btn::after,
+:root[data-ui-style="linux-tui"] .preset-chip::after,
+:root[data-ui-style="linux-tui"] .approval-actions .primary-cta::after,
+:root[data-ui-style="linux-tui"] .dialog-footer .primary-cta::after {
+  content: "]";
+  color: #7D8590;
+}
+
+:root[data-ui-style="linux-tui"] .tonal-btn:hover,
+:root[data-ui-style="linux-tui"] .compact-pill-btn:hover,
+:root[data-ui-style="linux-tui"] .preset-chip:hover {
+  background: var(--lt-bright);
+  color: #0E1012;
+}
+
+:root[data-ui-style="linux-tui"] .tonal-btn:hover::before,
+:root[data-ui-style="linux-tui"] .tonal-btn:hover::after,
+:root[data-ui-style="linux-tui"] .compact-pill-btn:hover::before,
+:root[data-ui-style="linux-tui"] .compact-pill-btn:hover::after,
+:root[data-ui-style="linux-tui"] .preset-chip:hover::before,
+:root[data-ui-style="linux-tui"] .preset-chip:hover::after {
+  color: #0E1012;
+}
+
+:root[data-ui-style="linux-tui"] .approval-actions .primary-cta,
+:root[data-ui-style="linux-tui"] .dialog-footer .primary-cta {
+  color: var(--lt-green);
+}
+
+:root[data-ui-style="linux-tui"] .approval-actions .primary-cta:hover,
+:root[data-ui-style="linux-tui"] .dialog-footer .primary-cta:hover {
+  background: var(--lt-green);
+  color: #0E1012;
+}
+
+:root[data-ui-style="linux-tui"] .approval-actions .primary-cta:hover::before,
+:root[data-ui-style="linux-tui"] .approval-actions .primary-cta:hover::after,
+:root[data-ui-style="linux-tui"] .dialog-footer .primary-cta:hover::before,
+:root[data-ui-style="linux-tui"] .dialog-footer .primary-cta:hover::after {
+  color: #0E1012;
+}
+
+:root[data-ui-style="linux-tui"] .danger-outlined-btn {
+  color: var(--lt-red);
+}
+
+:root[data-ui-style="linux-tui"] .danger-outlined-btn:hover {
+  background: var(--lt-red);
+  color: #0E1012;
+}
+
+:root[data-ui-style="linux-tui"] .danger-outlined-btn:hover::before,
+:root[data-ui-style="linux-tui"] .danger-outlined-btn:hover::after {
+  color: #0E1012;
+}
+
+:root[data-ui-style="linux-tui"] .text-btn,
+:root[data-ui-style="linux-tui"] .filter-chip {
+  height: 24px;
+  padding: 0 5px;
+  background: transparent;
+  border: none;
+  color: #7D8590;
+  font-size: 12.5px;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="linux-tui"] .text-btn:hover,
+:root[data-ui-style="linux-tui"] .filter-chip:hover {
+  background: #1B1F24;
+  color: var(--lt-bright);
+}
+
+:root[data-ui-style="linux-tui"] .filter-chip[aria-pressed="true"] {
+  color: var(--lt-red);
+}
+
+/* Main viewport + bottom tmux status bar */
+:root[data-ui-style="linux-tui"] .content-card {
+  background: #0E1012;
+  border: none;
+  padding: 0;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+:root[data-ui-style="linux-tui"] .tab-panel {
+  order: 1;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 24px 24px 24px;
+}
+
+:root[data-ui-style="linux-tui"] .tab-header {
+  order: 2;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 16px;
+  background: #14171A;
+  border-top: 1px solid #23282E;
+  border-bottom: none;
+  gap: 12px;
+  flex-wrap: nowrap;
+}
+
+:root[data-ui-style="linux-tui"] .tab-bar {
+  gap: 12px;
+}
+
+:root[data-ui-style="linux-tui"] .tab-btn {
+  height: 28px;
+  padding: 0 2px;
+  background: transparent;
+  border: none;
+  color: #7D8590;
+  font-size: 12.5px;
+  text-transform: lowercase;
+}
+
+:root[data-ui-style="linux-tui"] .tab-btn:hover {
+  color: #D5D9DF;
+}
+
+:root[data-ui-style="linux-tui"] .tab-btn.active {
+  background: transparent;
+  color: var(--lt-green);
+  font-weight: 700;
+}
+
+:root[data-ui-style="linux-tui"] .tab-btn.active::after {
+  content: "*";
+}
+
+:root[data-ui-style="linux-tui"] .tab-btn .count-tag {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  margin-left: 2px;
+  opacity: 0.75;
+}
+
+:root[data-ui-style="linux-tui"] .tab-actions {
+  gap: 8px;
+}
+
+:root[data-ui-style="linux-tui"] .search-input,
+:root[data-ui-style="linux-tui"] .note-input,
+:root[data-ui-style="linux-tui"] .device-select {
+  height: 22px;
+  padding: 0 6px;
+  background: #0E1012;
+  border: 1px solid #23282E;
+  color: var(--lt-bright);
+  font-size: 12px;
+}
+
+/* Full-Verbosity Linux Terminal Stream Blocks */
+:root[data-ui-style="linux-tui"] .lt-cmd-block {
+  margin-bottom: 18px;
+}
+
+:root[data-ui-style="linux-tui"] .lt-cmd-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+:root[data-ui-style="linux-tui"] .lt-cmd-prompt {
+  min-width: 0;
+  word-break: break-word;
+  line-height: 1.55;
+}
+
+:root[data-ui-style="linux-tui"] .lt-host {
+  color: var(--lt-green);
+  font-weight: 700;
+}
+
+:root[data-ui-style="linux-tui"] .lt-sep {
+  color: #7D8590;
+}
+
+:root[data-ui-style="linux-tui"] .lt-cwd {
+  color: var(--lt-blue);
+  font-weight: 700;
+}
+
+:root[data-ui-style="linux-tui"] .lt-cmd {
+  color: var(--lt-bright);
+}
+
+:root[data-ui-style="linux-tui"] .lt-cmd-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: #7D8590;
+}
+
+:root[data-ui-style="linux-tui"] .lt-cmd-actions {
+  display: inline-flex;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity 90ms linear;
+}
+
+:root[data-ui-style="linux-tui"] .lt-cmd-block:hover .lt-cmd-actions,
+:root[data-ui-style="linux-tui"] .lt-cmd-block:focus-within .lt-cmd-actions {
+  opacity: 1;
+}
+
+:root[data-ui-style="linux-tui"] .lt-inline-link {
+  background: transparent;
+  border: none;
+  color: #7D8590;
+  padding: 0 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+:root[data-ui-style="linux-tui"] .lt-inline-link:hover {
+  background: #1B1F24;
+  color: var(--lt-bright);
+}
+
+:root[data-ui-style="linux-tui"] .lt-stdout {
+  margin: 4px 0 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #D5D9DF;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.56;
+}
+
+:root[data-ui-style="linux-tui"] .lt-args {
+  margin: 6px 0 0 0;
+  padding: 6px 12px;
+  border-left: 1px solid #23282E;
+  color: #7D8590;
+  font-family: inherit;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+:root[data-ui-style="linux-tui"] .lt-c-green { color: var(--lt-green); }
+:root[data-ui-style="linux-tui"] .lt-c-blue  { color: var(--lt-blue); }
+:root[data-ui-style="linux-tui"] .lt-c-red   { color: var(--lt-red); }
+:root[data-ui-style="linux-tui"] .lt-c-amber { color: var(--lt-amber); }
+
+:root[data-ui-style="linux-tui"] .lt-empty {
+  color: #7D8590;
+  margin-bottom: 12px;
+}
+
+:root[data-ui-style="linux-tui"] .lt-idle-prompt {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+}
+
+:root[data-ui-style="linux-tui"] .lt-cursor {
+  display: inline-block;
+  width: 8px;
+  height: 15px;
+  background: #7D8590;
+  margin-left: 6px;
+  animation: lt-blink 1.1s steps(2, start) infinite;
+}
+
+@keyframes lt-blink {
+  to { opacity: 0; }
+}
+
+/* Flat Skills, Instructions, Devices, Modals */
+:root[data-ui-style="linux-tui"] .skill-row,
+:root[data-ui-style="linux-tui"] .device-row,
+:root[data-ui-style="linux-tui"] .directive-row {
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid #1C2026;
+  padding: 7px 6px;
+}
+
+:root[data-ui-style="linux-tui"] .skill-row:hover,
+:root[data-ui-style="linux-tui"] .device-row:hover {
+  background: #1B1F24;
+}
+
+:root[data-ui-style="linux-tui"] .skill-cmd {
+  color: var(--lt-green);
+}
+
+:root[data-ui-style="linux-tui"] .skill-source {
+  background: transparent;
+  border: none;
+  color: #7D8590;
+  padding: 0;
+}
+
+:root[data-ui-style="linux-tui"] .instr-block {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+:root[data-ui-style="linux-tui"] .hook-textarea {
+  background: #14171A;
+  border: 1px solid #23282E;
+  color: #D5D9DF;
+}
+
+:root[data-ui-style="linux-tui"] .m3-dialog {
+  background: #0E1012;
+  border: 1px solid #23282E;
+  color: #D5D9DF;
+}
+
+:root[data-ui-style="linux-tui"] .mono-box,
+:root[data-ui-style="linux-tui"] .skill-code-view {
+  background: #14171A;
+  border: 1px solid #23282E;
+  color: #D5D9DF;
+}
+
