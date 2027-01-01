@@ -97,8 +97,13 @@ function globToRegex(glob: string, caseInsensitive: boolean): RegExp {
     const ch = glob[i];
     if (ch === "*") {
       if (glob[i + 1] === "*") {
-        out += ".*";
-        i += 1;
+        if (glob[i + 2] === "/") {
+          out += "(?:.*/)?";
+          i += 2;
+        } else {
+          out += ".*";
+          i += 1;
+        }
       } else {
         out += "[^/]*";
       }
@@ -119,9 +124,19 @@ function atomicWriteText(targetPath: string, content: string): void {
   if (parentDir && !fs.existsSync(parentDir)) {
     fs.mkdirSync(parentDir, { recursive: true });
   }
-  const tmp = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, content, "utf-8");
-  fs.renameSync(tmp, targetPath);
+  const nonce = crypto.randomBytes(4).toString("hex");
+  const tmp = `${targetPath}.${process.pid}.${Date.now()}.${nonce}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, "utf-8");
+    fs.renameSync(tmp, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 function findWindowsBash(): string | null {
@@ -578,6 +593,8 @@ function killProcessTree(pid: number): void {
   }
 }
 
+const MAX_SPAWN_BUFFER_BYTES = 2 * 1024 * 1024;
+
 function spawnShell(
   exe: string,
   args: string[],
@@ -588,6 +605,10 @@ function spawnShell(
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let timedOut = false;
     let settled = false;
 
@@ -609,10 +630,24 @@ function spawnShell(
     }, timeoutMs);
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf-8");
+      if (stdoutTruncated) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_SPAWN_BUFFER_BYTES) {
+        stdoutTruncated = true;
+        stdout += "\n[truncated: stdout exceeded 2 MB limit]\n";
+      } else {
+        stdout += chunk.toString("utf-8");
+      }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf-8");
+      if (stderrTruncated) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > MAX_SPAWN_BUFFER_BYTES) {
+        stderrTruncated = true;
+        stderr += "\n[truncated: stderr exceeded 2 MB limit]\n";
+      } else {
+        stderr += chunk.toString("utf-8");
+      }
     });
 
     child.on("error", (err) => {
@@ -1269,9 +1304,38 @@ export class PiToolset {
 
     if (!this.config.unrestricted) {
       const rootResolved = path.resolve(this.config.rootDir);
-      const cmpCand = process.platform === "win32" ? candidate.toLowerCase() : candidate;
-      const cmpRoot = process.platform === "win32" ? rootResolved.toLowerCase() : rootResolved;
-      if (cmpCand !== cmpRoot && !cmpCand.startsWith(cmpRoot + path.sep)) {
+      let rootReal = rootResolved;
+      try {
+        rootReal = fs.realpathSync(rootResolved);
+      } catch {
+        rootReal = rootResolved;
+      }
+
+      let candReal = candidate;
+      const missingParts: string[] = [];
+      let probe = candidate;
+      for (;;) {
+        try {
+          const resolved = fs.realpathSync(probe);
+          candReal = missingParts.length > 0
+            ? path.join(resolved, ...missingParts.reverse())
+            : resolved;
+          break;
+        } catch {
+          const parent = path.dirname(probe);
+          if (parent === probe) {
+            candReal = candidate;
+            break;
+          }
+          missingParts.push(path.basename(probe));
+          probe = parent;
+        }
+      }
+
+      const cmpCand = process.platform === "win32" ? candReal.toLowerCase() : candReal;
+      const cmpRoot = process.platform === "win32" ? rootReal.toLowerCase() : rootReal;
+      const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : cmpRoot + path.sep;
+      if (cmpCand !== cmpRoot && !cmpCand.startsWith(prefix)) {
         throw new Error(
           `Path '${candidate}' is outside workspace root '${rootResolved}'. Switch to Full PC access in Pi-MCP Mediator to allow external paths.`,
         );
@@ -1936,7 +2000,7 @@ export class PiToolset {
           `Edit ${i + 1}/${editList.length}: \`oldText\` matched ${count} locations in ${target}. No changes written; include more surrounding context.`,
         );
       }
-      updated = updated.replace(effectiveOld, effectiveNew);
+      updated = updated.replace(effectiveOld, () => effectiveNew);
     }
 
     atomicWriteText(target, updated);
@@ -2533,7 +2597,7 @@ export class PiToolset {
         taskId: task.id,
         elapsedSec,
       });
-      const activeNote = this.tasks.formatActiveAutoBackgroundNote(task.id);
+      const activeNote = this.tasks.formatActiveAutoBackgroundNote(task.id, ctx.agentId);
       return {
         isError: false,
         content: [{ type: "text", text: this._formatRunningTaskText(task, elapsedSec, 12_000) + activeNote }],
@@ -2862,6 +2926,9 @@ export class PiToolset {
   }
 
   private async _toolScreenshot(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+    if (typeof args.save_path === "string" && args.save_path.trim().length > 0) {
+      this._requireWritable();
+    }
     const monitor = args.monitor === "primary" ? "primary" : "all";
     const maxDim = Math.min(3840, Math.max(320, Number(args.max_width ?? this.config.maxImageDim) || this.config.maxImageDim));
     const raw = await this.captureScreenBytes(monitor, maxDim);

@@ -76,6 +76,20 @@ jobs:
       - name: List release files
         run: ls -lh release-assets
 
+      - name: Generate SHA256SUMS manifest
+        run: |
+          cd release-assets
+          FILES=""
+          for f in Pi-MCP.exe Pi-MCP-Linux-x86_64.AppImage Pi-MCP-Linux-amd64.deb; do
+            if [ -f "$f" ]; then
+              FILES="$FILES $f"
+            fi
+          done
+          if [ -n "$FILES" ]; then
+            sha256sum $FILES > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          fi
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

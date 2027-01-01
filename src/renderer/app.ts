@@ -64,6 +64,13 @@ let revealSecrets = false;
 let skillFilter = "";
 let activityErrorsOnly = false;
 let activityDeviceFilter = "all";
+let activityDirty = false;
+const expandedTuiArgsIds = new Set<string>();
+let tuiHasRendered = false;
+const buttonFlashState = new WeakMap<
+  HTMLButtonElement,
+  { orig: string; timer: ReturnType<typeof setTimeout> }
+>();
 let hookSaveTimer: number | null = null;
 let currentModalSkillCmd = "";
 let currentModalFilePath = "";
@@ -222,6 +229,8 @@ function extractTuiCommand(act: ActivityEntry): string {
   return act.summary ? `${act.toolName} ${act.summary}` : act.toolName;
 }
 
+const MAX_TUI_HIGHLIGHTED_LINES = 400;
+
 function appendTuiStdout(pre: HTMLElement, text: string, outcome: ActivityEntry["outcome"]): void {
   const lines = text.split(/\r?\n/);
   const isDiff = lines.some((l) => l.startsWith("@@ ")) || (lines.some((l) => l.startsWith("--- ")) && lines.some((l) => l.startsWith("+++ ")));
@@ -230,7 +239,9 @@ function appendTuiStdout(pre: HTMLElement, text: string, outcome: ActivityEntry[
     return;
   }
   const frag = document.createDocumentFragment();
-  lines.forEach((line, idx) => {
+  const limit = Math.min(lines.length, MAX_TUI_HIGHLIGHTED_LINES);
+  for (let idx = 0; idx < limit; idx++) {
+    const line = lines[idx];
     const span = document.createElement("span");
     if (isDiff) {
       if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) {
@@ -247,7 +258,10 @@ function appendTuiStdout(pre: HTMLElement, text: string, outcome: ActivityEntry[
     }
     span.textContent = idx < lines.length - 1 ? `${line}\n` : line;
     frag.appendChild(span);
-  });
+  }
+  if (lines.length > MAX_TUI_HIGHLIGHTED_LINES) {
+    frag.appendChild(document.createTextNode(lines.slice(MAX_TUI_HIGHLIGHTED_LINES).join("\n")));
+  }
   pre.appendChild(frag);
 }
 
@@ -262,11 +276,17 @@ function formatBytes(bytes: number): string {
 }
 
 function flashButtonLabel(btn: HTMLButtonElement, tempText: string): void {
-  const prev = btn.textContent || "";
+  const existing = buttonFlashState.get(btn);
+  const orig = existing ? existing.orig : (btn.textContent || "");
+  if (existing) {
+    clearTimeout(existing.timer);
+  }
   btn.textContent = tempText;
-  setTimeout(() => {
-    btn.textContent = prev;
+  const timer = setTimeout(() => {
+    btn.textContent = orig;
+    buttonFlashState.delete(btn);
   }, 1100);
+  buttonFlashState.set(btn, { orig, timer });
 }
 
 function maskSecret(val: string): string {
@@ -593,6 +613,111 @@ function renderAllowedGrants(dirs: string[]): void {
   }
 }
 
+function getScopedApprovals(state: MediatorState): ApprovalRequest[] {
+  return selectedAgentId
+    ? state.pendingApprovals.filter((a) => a.agentId === selectedAgentId)
+    : state.pendingApprovals;
+}
+
+function buildTuiCommandBlock(act: ActivityEntry, tuiCwd: string, sig: string): HTMLElement {
+  const block = document.createElement("article");
+  block.className = `lt-cmd-block outcome-${act.outcome}`;
+  block.dataset.actId = act.id;
+  block.dataset.sig = sig;
+
+  const line = document.createElement("div");
+  line.className = "lt-cmd-line";
+
+  const prompt = document.createElement("div");
+  prompt.className = "lt-cmd-prompt";
+
+  const userHost = document.createElement("span");
+  userHost.className = "lt-host";
+  const agentLabel = act.agentName || act.agentId || "pi-mcp";
+  const hostLabel =
+    act.deviceId && act.deviceId !== "local"
+      ? (act.deviceName || act.deviceId).replace(/\s+/g, "-").toLowerCase()
+      : "linux";
+  userHost.textContent = `${agentLabel}@${hostLabel}`;
+
+  const colon = document.createElement("span");
+  colon.className = "lt-sep";
+  colon.textContent = ":";
+
+  const cwdEl = document.createElement("span");
+  cwdEl.className = "lt-cwd";
+  cwdEl.textContent = tuiCwd;
+
+  const sigil = document.createElement("span");
+  sigil.className = "lt-sep";
+  sigil.textContent = "$ ";
+
+  const cmdEl = document.createElement("span");
+  cmdEl.className = "lt-cmd";
+  cmdEl.textContent = extractTuiCommand(act);
+
+  prompt.append(userHost, colon, cwdEl, sigil, cmdEl);
+
+  const right = document.createElement("div");
+  right.className = "lt-cmd-right";
+
+  const actions = document.createElement("span");
+  actions.className = "lt-cmd-actions";
+
+  const fullText = `${act.timestamp} ${act.toolName} (${act.outcome})\n$ ${extractTuiCommand(act)}\n${act.detail || ""}`;
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "lt-inline-link";
+  copyBtn.textContent = "copy";
+  copyBtn.addEventListener("click", async () => {
+    await window.piMcp.copyText(fullText);
+    flashButtonLabel(copyBtn, "copied");
+  });
+
+  const argsBtn = document.createElement("button");
+  argsBtn.type = "button";
+  argsBtn.className = "lt-inline-link";
+  argsBtn.textContent = "args";
+
+  actions.append(copyBtn, argsBtn);
+
+  const meta = document.createElement("span");
+  meta.className = "lt-meta";
+  const durText = typeof act.durationMs === "number" ? `${act.durationMs}ms` : act.outcome;
+  meta.textContent = durText;
+
+  right.append(actions, meta);
+  line.append(prompt, right);
+  block.appendChild(line);
+
+  if (act.detail) {
+    const outPre = document.createElement("pre");
+    outPre.className = "lt-stdout";
+    appendTuiStdout(outPre, act.detail, act.outcome);
+    block.appendChild(outPre);
+  } else if (act.outcome === "pending") {
+    const pend = document.createElement("div");
+    pend.className = "lt-c-amber";
+    pend.textContent = "running...";
+    block.appendChild(pend);
+  }
+
+  const argsPre = document.createElement("pre");
+  argsPre.className = "lt-args";
+  argsPre.hidden = !expandedTuiArgsIds.has(act.id);
+  argsPre.textContent = act.argsJson || "{}";
+  argsBtn.addEventListener("click", () => {
+    const nextHidden = !argsPre.hidden;
+    argsPre.hidden = nextHidden;
+    if (nextHidden) expandedTuiArgsIds.delete(act.id);
+    else expandedTuiArgsIds.add(act.id);
+  });
+  block.appendChild(argsPre);
+
+  return block;
+}
+
 function renderActivities(state: MediatorState): void {
   const activities = state.activities;
   const sessionEstablished = state.sessionEstablished;
@@ -603,6 +728,11 @@ function renderActivities(state: MediatorState): void {
 
   const isController = state.role === "controller";
   el.activityDeviceFilter.hidden = activeTab !== "activity" || !isController;
+  if (activeTab !== "activity") {
+    activityDirty = true;
+    return;
+  }
+  activityDirty = false;
   if (isController) {
     const knownDevices = new Map<string, string>();
     knownDevices.set("local", "This PC");
@@ -666,102 +796,54 @@ function renderActivities(state: MediatorState): void {
   }
 
   if (state.uiStyle === "linux-tui") {
-    el.activityList.innerHTML = "";
+    const panel = el.panelActivity;
+    const wasPinnedToBottom =
+      !tuiHasRendered ||
+      panel.scrollHeight - panel.scrollTop - panel.clientHeight <= 48;
     const tuiCwd = formatTuiPath(state.rootDir);
+
+    const existingBlocks = new Map<string, HTMLElement>();
+    for (const child of Array.from(el.activityList.children)) {
+      if (child instanceof HTMLElement && child.classList.contains("lt-cmd-block") && child.dataset.actId) {
+        existingBlocks.set(child.dataset.actId, child);
+      } else {
+        child.remove();
+      }
+    }
+
     // Chronological order (oldest -> newest at bottom, like a real Linux terminal)
     const chronological = [...visible].reverse();
+    const desiredIds = new Set<string>();
+    const desiredNodes: HTMLElement[] = [];
+
     for (const act of chronological) {
-      const block = document.createElement("article");
-      block.className = `lt-cmd-block outcome-${act.outcome}`;
-
-      const line = document.createElement("div");
-      line.className = "lt-cmd-line";
-
-      const prompt = document.createElement("div");
-      prompt.className = "lt-cmd-prompt";
-
-      const userHost = document.createElement("span");
-      userHost.className = "lt-host";
-      const agentLabel = act.agentName || act.agentId || "pi-mcp";
-      const hostLabel =
-        act.deviceId && act.deviceId !== "local"
-          ? (act.deviceName || act.deviceId).replace(/\s+/g, "-").toLowerCase()
-          : "linux";
-      userHost.textContent = `${agentLabel}@${hostLabel}`;
-
-      const colon = document.createElement("span");
-      colon.className = "lt-sep";
-      colon.textContent = ":";
-
-      const cwdEl = document.createElement("span");
-      cwdEl.className = "lt-cwd";
-      cwdEl.textContent = tuiCwd;
-
-      const sigil = document.createElement("span");
-      sigil.className = "lt-sep";
-      sigil.textContent = "$ ";
-
-      const cmdEl = document.createElement("span");
-      cmdEl.className = "lt-cmd";
-      cmdEl.textContent = extractTuiCommand(act);
-
-      prompt.append(userHost, colon, cwdEl, sigil, cmdEl);
-
-      const right = document.createElement("div");
-      right.className = "lt-cmd-right";
-
-      const actions = document.createElement("span");
-      actions.className = "lt-cmd-actions";
-
-      const fullText = `${act.timestamp} ${act.toolName} (${act.outcome})\n$ ${extractTuiCommand(act)}\n${act.detail || ""}`;
-
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "lt-inline-link";
-      copyBtn.textContent = "copy";
-      copyBtn.addEventListener("click", async () => {
-        await window.piMcp.copyText(fullText);
-        flashButtonLabel(copyBtn, "copied");
-      });
-
-      const argsBtn = document.createElement("button");
-      argsBtn.type = "button";
-      argsBtn.className = "lt-inline-link";
-      argsBtn.textContent = "args";
-
-      actions.append(copyBtn, argsBtn);
-
-      const meta = document.createElement("span");
-      meta.className = "lt-meta";
-      const durText = typeof act.durationMs === "number" ? `${act.durationMs}ms` : act.outcome;
-      meta.textContent = durText;
-
-      right.append(actions, meta);
-      line.append(prompt, right);
-      block.appendChild(line);
-
-      if (act.detail) {
-        const outPre = document.createElement("pre");
-        outPre.className = "lt-stdout";
-        appendTuiStdout(outPre, act.detail, act.outcome);
-        block.appendChild(outPre);
-      } else if (act.outcome === "pending") {
-        const pend = document.createElement("div");
-        pend.className = "lt-c-amber";
-        pend.textContent = "running...";
-        block.appendChild(pend);
+      desiredIds.add(act.id);
+      const sig = `${act.outcome}|${act.durationMs ?? ""}|${(act.detail || "").length}|${tuiCwd}`;
+      const existing = existingBlocks.get(act.id);
+      if (existing && existing.dataset.sig === sig) {
+        const argsPre = existing.querySelector(".lt-args");
+        if (argsPre instanceof HTMLElement) {
+          argsPre.hidden = !expandedTuiArgsIds.has(act.id);
+        }
+        desiredNodes.push(existing);
+      } else {
+        desiredNodes.push(buildTuiCommandBlock(act, tuiCwd, sig));
       }
+    }
 
-      const argsPre = document.createElement("pre");
-      argsPre.className = "lt-args";
-      argsPre.hidden = true;
-      argsPre.textContent = act.argsJson || "{}";
-      argsBtn.addEventListener("click", () => {
-        argsPre.hidden = !argsPre.hidden;
-      });
-      block.appendChild(argsPre);
+    for (const [id, node] of existingBlocks.entries()) {
+      if (!desiredIds.has(id)) {
+        node.remove();
+      }
+    }
 
-      el.activityList.appendChild(block);
+    let cursor: ChildNode | null = el.activityList.firstChild;
+    for (const node of desiredNodes) {
+      if (node !== cursor) {
+        el.activityList.insertBefore(node, cursor);
+      } else {
+        cursor = cursor.nextSibling;
+      }
     }
 
     if (state.pendingApprovals.length === 0) {
@@ -772,12 +854,16 @@ function renderActivities(state: MediatorState): void {
       el.activityList.appendChild(idle);
     }
 
-    requestAnimationFrame(() => {
-      el.panelActivity.scrollTop = el.panelActivity.scrollHeight;
-    });
+    tuiHasRendered = true;
+    if (wasPinnedToBottom) {
+      requestAnimationFrame(() => {
+        el.panelActivity.scrollTop = el.panelActivity.scrollHeight;
+      });
+    }
     return;
   }
 
+  tuiHasRendered = false;
   el.activityList.innerHTML = "";
   for (const act of visible) {
     const details = document.createElement("details");
@@ -1484,9 +1570,7 @@ function render(state: MediatorState): void {
   el.securitySummary.textContent = SECURITY_DESCRIPTIONS[state.securityMode];
 
   renderAgentTabs(state.agents || []);
-  const scopedApprovals = selectedAgentId
-    ? state.pendingApprovals.filter((a) => a.agentId === selectedAgentId)
-    : state.pendingApprovals;
+  const scopedApprovals = getScopedApprovals(state);
   const scopedTasks = selectedAgentId
     ? state.runningTasks.filter((t) => t.agentId === selectedAgentId)
     : state.runningTasks;
@@ -1532,6 +1616,9 @@ function switchTab(tab: "activity" | "skills" | "instructions" | "devices" | "sh
   el.pairCodeToggleBtn.hidden = tab !== "devices";
   el.copyPairUrlBtn.hidden = tab !== "devices";
   el.discoverDevicesBtn.hidden = tab !== "devices";
+  if (tab === "activity" && activityDirty && currentState) {
+    renderActivities(currentState);
+  }
   if (tab === "devices") {
     void window.piMcp.discoverDevices().then((next) => render(next));
   }
@@ -1584,16 +1671,19 @@ document.addEventListener("keydown", async (e) => {
       else el.settingsDialog.showModal();
       return;
     }
-    if (!el.settingsDialog.open && !el.skillDialog.open && currentState.pendingApprovals.length > 0) {
-      if (e.key.toLowerCase() === "y") {
-        e.preventDefault();
-        render(await window.piMcp.resolveApproval(currentState.pendingApprovals[0].id, true));
-        return;
-      }
-      if (e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        render(await window.piMcp.resolveApproval(currentState.pendingApprovals[0].id, false));
-        return;
+    if (!el.settingsDialog.open && !el.skillDialog.open) {
+      const scopedApprovals = getScopedApprovals(currentState);
+      if (scopedApprovals.length > 0) {
+        if (e.key.toLowerCase() === "y") {
+          e.preventDefault();
+          render(await window.piMcp.resolveApproval(scopedApprovals[0].id, true));
+          return;
+        }
+        if (e.key.toLowerCase() === "n") {
+          e.preventDefault();
+          render(await window.piMcp.resolveApproval(scopedApprovals[0].id, false));
+          return;
+        }
       }
     }
   }
@@ -1624,11 +1714,12 @@ document.addEventListener("keydown", async (e) => {
       e.key === "Enter" &&
       !el.settingsDialog.open &&
       !el.skillDialog.open &&
-      currentState &&
-      currentState.pendingApprovals.length > 0
+      currentState
     ) {
+      const scopedApprovals = getScopedApprovals(currentState);
+      if (scopedApprovals.length === 0) return;
       e.preventDefault();
-      render(await window.piMcp.resolveApproval(currentState.pendingApprovals[0].id, true));
+      render(await window.piMcp.resolveApproval(scopedApprovals[0].id, true));
     }
   }
 });
@@ -1727,7 +1818,10 @@ el.pairCodeInput.addEventListener("keydown", (e) => {
 
 el.copyPairUrlBtn.addEventListener("click", async () => {
   if (!currentState) return;
-  const base = currentState.publicUrl || `http://127.0.0.1:3847`;
+  const base =
+    currentState.publicUrl ||
+    currentState.connection?.localUrl ||
+    "http://127.0.0.1:3847";
   await window.piMcp.copyText(`${base.replace(/\/+$/, "")}/pair`);
   flashButtonLabel(el.copyPairUrlBtn, "Copied");
 });

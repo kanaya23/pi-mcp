@@ -60,7 +60,13 @@ function parseArgs(argv: string[]): {
     } else if (a === "--read-only") {
       out.readOnly = true;
     } else if (a === "--port" && argv[i + 1]) {
-      out.port = Number(argv[++i]);
+      const rawPort = argv[++i];
+      const port = Number(rawPort);
+      if (!/^\d+$/.test(rawPort) || !Number.isInteger(port) || port < 1 || port > 65535) {
+        console.error(`Invalid --port value "${rawPort}". Expected an integer between 1 and 65535.`);
+        process.exit(1);
+      }
+      out.port = port;
     } else if (a === "--host" && argv[i + 1]) {
       out.host = argv[++i];
     } else if (a === "--root" && argv[i + 1]) {
@@ -68,7 +74,15 @@ function parseArgs(argv: string[]): {
     } else if (a === "--provider" && argv[i + 1]) {
       out.provider = argv[++i] as TunnelProvider;
     } else if (a === "--security" && argv[i + 1]) {
-      out.securityMode = argv[++i] as SecurityMode;
+      const rawMode = argv[++i];
+      const validModes: SecurityMode[] = ["turbo", "turbo-guarded", "request-review"];
+      if (!validModes.includes(rawMode as SecurityMode)) {
+        console.error(
+          `Invalid --security value "${rawMode}". Expected one of: ${validModes.join(" | ")}.`,
+        );
+        process.exit(1);
+      }
+      out.securityMode = rawMode as SecurityMode;
     }
   }
   return out;

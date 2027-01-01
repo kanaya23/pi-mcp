@@ -575,6 +575,7 @@ export class TunnelManager {
   private readonly dataDir: string;
   private activeChild: ChildProcess | null = null;
   private activeProvider: ActiveTunnelProvider = "";
+  private startGeneration = 0;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -731,8 +732,12 @@ export class TunnelManager {
     ngrokOpts?: NgrokOptions,
     onProgress?: (note: string) => void,
     onUnexpectedExit?: (code: number | null) => void,
+    gen = this.startGeneration,
   ): Promise<TunnelStartResult> {
     const exe = await ensureNgrokCli(this.dataDir, onProgress);
+    if (gen !== this.startGeneration) {
+      throw new Error("Tunnel start cancelled.");
+    }
     const domain = (ngrokOpts?.domain ?? "")
       .replace(/^https?:\/\//i, "")
       .split("/")[0]
@@ -758,18 +763,28 @@ export class TunnelManager {
       onUnexpectedExit,
       { env: childEnv, expectedDomain: domain },
     );
+    if (gen !== this.startGeneration) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw new Error("Tunnel start cancelled.");
+    }
     try {
       await this._waitForHealthyTunnel(
         publicUrl,
         "ngrok",
         15_000,
         onProgress,
-        () => this.activeChild === child && child.exitCode === null,
+        () => gen === this.startGeneration && this.activeChild === child && child.exitCode === null,
       );
     } catch (err) {
       if (this.activeChild === child) this.activeChild = null;
       terminateChild(child);
       throw err;
+    }
+    if (gen !== this.startGeneration) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw new Error("Tunnel start cancelled.");
     }
     this.activeProvider = "ngrok";
     return { publicUrl, activeProvider: "ngrok" };
@@ -779,8 +794,12 @@ export class TunnelManager {
     localPort: number,
     onProgress?: (note: string) => void,
     onUnexpectedExit?: (code: number | null) => void,
+    gen = this.startGeneration,
   ): Promise<TunnelStartResult> {
     const exe = await ensureCloudflaredCli(this.dataDir, onProgress);
+    if (gen !== this.startGeneration) {
+      throw new Error("Tunnel start cancelled.");
+    }
     onProgress?.("Connecting Cloudflare quick tunnel (TCP 7844)...");
     const args = [
       "tunnel",
@@ -802,19 +821,29 @@ export class TunnelManager {
       onProgress,
       onUnexpectedExit,
     );
+    if (gen !== this.startGeneration) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw new Error("Tunnel start cancelled.");
+    }
     try {
       await this._waitForHealthyTunnel(
         publicUrl,
         "Cloudflare",
         18_000,
         onProgress,
-        () => this.activeChild === child && child.exitCode === null,
+        () => gen === this.startGeneration && this.activeChild === child && child.exitCode === null,
         2_500,
       );
     } catch (err) {
       if (this.activeChild === child) this.activeChild = null;
       terminateChild(child);
       throw err;
+    }
+    if (gen !== this.startGeneration) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw new Error("Tunnel start cancelled.");
     }
     this.activeProvider = "cloudflare";
     return { publicUrl, activeProvider: "cloudflare" };
@@ -825,6 +854,7 @@ export class TunnelManager {
     args: string[],
     onProgress?: (note: string) => void,
     onUnexpectedExit?: (code: number | null) => void,
+    gen = this.startGeneration,
   ): Promise<TunnelStartResult> {
     const sshExe = findSshCli();
     if (!sshExe) {
@@ -833,6 +863,9 @@ export class TunnelManager {
           ? "Windows OpenSSH (ssh.exe) not found on this machine."
           : "OpenSSH client (ssh) not found on PATH. Install openssh-client.",
       );
+    }
+    if (gen !== this.startGeneration) {
+      throw new Error("Tunnel start cancelled.");
     }
     onProgress?.(`Connecting ${endpointLabel}...`);
     const { publicUrl, child } = await this._spawnAndWaitForUrl(
@@ -845,18 +878,28 @@ export class TunnelManager {
       onProgress,
       onUnexpectedExit,
     );
+    if (gen !== this.startGeneration) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw new Error("Tunnel start cancelled.");
+    }
     try {
       await this._waitForHealthyTunnel(
         publicUrl,
         endpointLabel,
         15_000,
         onProgress,
-        () => this.activeChild === child && child.exitCode === null,
+        () => gen === this.startGeneration && this.activeChild === child && child.exitCode === null,
       );
     } catch (err) {
       if (this.activeChild === child) this.activeChild = null;
       terminateChild(child);
       throw err;
+    }
+    if (gen !== this.startGeneration) {
+      if (this.activeChild === child) this.activeChild = null;
+      terminateChild(child);
+      throw new Error("Tunnel start cancelled.");
     }
     this.activeProvider = "ssh";
     return { publicUrl, activeProvider: "ssh" };
@@ -866,6 +909,7 @@ export class TunnelManager {
     localPort: number,
     onProgress?: (note: string) => void,
     onUnexpectedExit?: (code: number | null) => void,
+    gen = this.startGeneration,
   ): Promise<TunnelStartResult> {
     const errors: string[] = [];
 
@@ -900,8 +944,10 @@ export class TunnelManager {
         ],
         onProgress,
         onUnexpectedExit,
+        gen,
       );
     } catch (err) {
+      if (gen !== this.startGeneration) throw err;
       errors.push(err instanceof Error ? err.message : String(err));
     }
 
@@ -931,8 +977,10 @@ export class TunnelManager {
         ],
         onProgress,
         onUnexpectedExit,
+        gen,
       );
     } catch (err) {
+      if (gen !== this.startGeneration) throw err;
       errors.push(err instanceof Error ? err.message : String(err));
     }
 
@@ -942,82 +990,19 @@ export class TunnelManager {
   private async _startTailscale(
     localPort: number,
     onProgress?: (note: string) => void,
+    gen = this.startGeneration,
   ): Promise<TunnelStartResult> {
     onProgress?.("Starting Tailscale Funnel...");
     const publicUrl = await this.tailscale.startFunnel(localPort);
+    if (gen !== this.startGeneration) {
+      await this.tailscale.stopFunnel().catch(() => undefined);
+      throw new Error("Tunnel start cancelled.");
+    }
     this.activeProvider = "tailscale";
     return { publicUrl, activeProvider: "tailscale" };
   }
 
-  public async start(
-    localPort: number,
-    provider: TunnelProvider,
-    onProgress?: (note: string) => void,
-    onUnexpectedExit?: (provider: ActiveTunnelProvider, code: number | null) => void,
-    ngrokOpts?: NgrokOptions,
-  ): Promise<TunnelStartResult> {
-    await this.stop();
-
-    if (provider === "local") {
-      this.activeProvider = "local";
-      return { publicUrl: "", activeProvider: "local" };
-    }
-    if (provider === "tailscale") {
-      return this._startTailscale(localPort, onProgress);
-    }
-    if (provider === "ngrok") {
-      return this._startNgrok(localPort, ngrokOpts, onProgress, (code) => onUnexpectedExit?.("ngrok", code));
-    }
-    if (provider === "cloudflare") {
-      return this._startCloudflare(localPort, onProgress, (code) => onUnexpectedExit?.("cloudflare", code));
-    }
-    if (provider === "ssh") {
-      return this._startSsh(localPort, onProgress, (code) => onUnexpectedExit?.("ssh", code));
-    }
-
-    // auto: Tailscale (if signed in) -> ngrok (if authtoken configured) -> Cloudflare (if TCP 7844 reachable) -> SSH (pinggy:443 -> localhost.run)
-    const errors: string[] = [];
-    if (await this.tailscale.hasActiveLogin()) {
-      try {
-        return await this._startTailscale(localPort, onProgress);
-      } catch (err) {
-        errors.push(`Tailscale: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    const hasNgrokToken = Boolean(ngrokOpts?.authToken?.trim()) || hasLocalNgrokAuthToken();
-    if (hasNgrokToken) {
-      try {
-        return await this._startNgrok(localPort, ngrokOpts, onProgress, (code) => onUnexpectedExit?.("ngrok", code));
-      } catch (err) {
-        errors.push(`ngrok: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    onProgress?.("Checking Cloudflare edge reachability (TCP 7844)...");
-    const cfEdgeOpen = await isCloudflareEdgeReachable();
-    if (cfEdgeOpen) {
-      try {
-        return await this._startCloudflare(localPort, onProgress, (code) => onUnexpectedExit?.("cloudflare", code));
-      } catch (err) {
-        errors.push(`Cloudflare: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    } else {
-      errors.push("Cloudflare: TCP 7844 blocked on this network, switching to SSH (443)");
-    }
-
-    try {
-      return await this._startSsh(localPort, onProgress, (code) => onUnexpectedExit?.("ssh", code));
-    } catch (err) {
-      errors.push(`SSH: ${err instanceof Error ? err.message : String(err)}`);
-    }
-
-    throw new Error(
-      `No public tunnel could start (${errors.join(" | ")}). Local server is still running at http://127.0.0.1:${localPort}/mcp`,
-    );
-  }
-
-  public async stop(): Promise<void> {
+  private async _stopActiveResources(): Promise<void> {
     const child = this.activeChild;
     this.activeChild = null;
     if (child) {
@@ -1027,5 +1012,93 @@ export class TunnelManager {
       await this.tailscale.stopFunnel();
     }
     this.activeProvider = "";
+  }
+
+  public async start(
+    localPort: number,
+    provider: TunnelProvider,
+    onProgress?: (note: string) => void,
+    onUnexpectedExit?: (provider: ActiveTunnelProvider, code: number | null) => void,
+    ngrokOpts?: NgrokOptions,
+  ): Promise<TunnelStartResult> {
+    const gen = ++this.startGeneration;
+    await this._stopActiveResources();
+    if (gen !== this.startGeneration) {
+      throw new Error("Tunnel start cancelled.");
+    }
+
+    if (provider === "local") {
+      this.activeProvider = "local";
+      return { publicUrl: "", activeProvider: "local" };
+    }
+    if (provider === "tailscale") {
+      return this._startTailscale(localPort, onProgress, gen);
+    }
+    if (provider === "ngrok") {
+      return this._startNgrok(localPort, ngrokOpts, onProgress, (code) => onUnexpectedExit?.("ngrok", code), gen);
+    }
+    if (provider === "cloudflare") {
+      return this._startCloudflare(localPort, onProgress, (code) => onUnexpectedExit?.("cloudflare", code), gen);
+    }
+    if (provider === "ssh") {
+      return this._startSsh(localPort, onProgress, (code) => onUnexpectedExit?.("ssh", code), gen);
+    }
+
+    // auto: Tailscale (if signed in) -> ngrok (if authtoken configured) -> Cloudflare (if TCP 7844 reachable) -> SSH (pinggy:443 -> localhost.run)
+    const errors: string[] = [];
+    const tsActive = await this.tailscale.hasActiveLogin();
+    if (gen !== this.startGeneration) {
+      throw new Error("Tunnel start cancelled.");
+    }
+    if (tsActive) {
+      try {
+        return await this._startTailscale(localPort, onProgress, gen);
+      } catch (err) {
+        if (gen !== this.startGeneration) throw err;
+        errors.push(`Tailscale: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const hasNgrokToken = Boolean(ngrokOpts?.authToken?.trim()) || hasLocalNgrokAuthToken();
+    if (hasNgrokToken) {
+      try {
+        return await this._startNgrok(localPort, ngrokOpts, onProgress, (code) => onUnexpectedExit?.("ngrok", code), gen);
+      } catch (err) {
+        if (gen !== this.startGeneration) throw err;
+        errors.push(`ngrok: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    onProgress?.("Checking Cloudflare edge reachability (TCP 7844)...");
+    const cfEdgeOpen = await isCloudflareEdgeReachable();
+    if (gen !== this.startGeneration) {
+      throw new Error("Tunnel start cancelled.");
+    }
+    if (cfEdgeOpen) {
+      try {
+        return await this._startCloudflare(localPort, onProgress, (code) => onUnexpectedExit?.("cloudflare", code), gen);
+      } catch (err) {
+        if (gen !== this.startGeneration) throw err;
+        errors.push(`Cloudflare: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      errors.push("Cloudflare: TCP 7844 blocked on this network, switching to SSH (443)");
+    }
+
+    try {
+      return await this._startSsh(localPort, onProgress, (code) => onUnexpectedExit?.("ssh", code), gen);
+    } catch (err) {
+      if (gen !== this.startGeneration) throw err;
+      errors.push(`SSH: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    throw new Error(
+      `No public tunnel could start (${errors.join(" | ")}). Local server is still running at http://127.0.0.1:${localPort}/mcp`,
+    );
+  }
+
+  public async stop(): Promise<void> {
+    this.startGeneration += 1;
+    await this._stopActiveResources();
   }
 }

@@ -21,9 +21,22 @@ export interface TraceRecord {
 
 const MAX_RING_BUFFER = 10_000;
 const MAX_CRASH_FILES = 5;
+const MAX_BLOBS = 20;
 const MAX_BOUNDARY_BYTES = 50 * 1024 * 1024; // 50 MB
 const MAX_BOUNDARY_ARCHIVES = 3;
 const MAX_INLINE_BYTES = 1024 * 1024; // 1 MB blob spill threshold
+const SECURE_FILE_MODE = 0o600;
+
+export function redactSecrets(input: string): string {
+  return input
+    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\bpimcp_[A-Za-z0-9\-_]+/gi, "pimcp_[REDACTED]")
+    .replace(/(\bAuthorization\s*:\s*)[^\r\n"',}]+/gi, "$1[REDACTED]")
+    .replace(
+      /(\b[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)\s*=\s*)[^\s"',;]+/gi,
+      "$1[REDACTED]",
+    );
+}
 
 export function safeStringify(data: unknown): string {
   const seen = new WeakSet<object>();
@@ -55,12 +68,14 @@ export class FlightRecorder {
     fs.mkdirSync(this.logsDir, { recursive: true });
     this.tier1File = path.join(this.logsDir, `boundary_${this.pid}.log`);
     this.tier2File = path.join(this.logsDir, `trace_${this.pid}.log`);
-    // Auto-prune Tier 2 trace on clean startup
+    // Auto-prune Tier 2 trace and stale logs/blobs on clean startup
     try {
-      fs.writeFileSync(this.tier2File, "", "utf-8");
+      fs.writeFileSync(this.tier2File, "", { encoding: "utf-8", mode: SECURE_FILE_MODE });
     } catch {
       // non-fatal
     }
+    this._pruneStalePidLogs();
+    this._pruneOldBlobs();
   }
 
   public installCrashHooks(onFatalExit = false): void {
@@ -80,13 +95,14 @@ export class FlightRecorder {
 
   public boundary(chokePoint: string, rawPayload: unknown): void {
     let payloadToStore = rawPayload;
-    const serializedRaw = safeStringify(rawPayload);
+    const serializedRaw = redactSecrets(safeStringify(rawPayload));
     if (Buffer.byteLength(serializedRaw, "utf-8") > MAX_INLINE_BYTES) {
       this.blobCounter += 1;
       const blobName = `blob_${this.pid}_${Date.now()}_${this.blobCounter}.bin`;
       const blobPath = path.join(this.logsDir, blobName);
       try {
-        fs.writeFileSync(blobPath, serializedRaw, "utf-8");
+        fs.writeFileSync(blobPath, serializedRaw, { encoding: "utf-8", mode: SECURE_FILE_MODE });
+        this._pruneOldBlobs();
         payloadToStore = {
           spilledToBlob: blobPath,
           byteLength: Buffer.byteLength(serializedRaw, "utf-8"),
@@ -106,10 +122,10 @@ export class FlightRecorder {
       chokePoint,
       rawPayload: payloadToStore,
     };
-    const line = `${safeStringify(record)}\n`;
+    const line = `${redactSecrets(safeStringify(record))}\n`;
     try {
-      this._rotateBoundaryIfNeeded();
-      fs.appendFileSync(this.tier1File, line, "utf-8");
+      this._rotateFileIfNeeded(this.tier1File);
+      fs.appendFileSync(this.tier1File, line, { encoding: "utf-8", mode: SECURE_FILE_MODE });
     } catch {
       // avoid throwing out-of-band
     }
@@ -129,7 +145,7 @@ export class FlightRecorder {
       returnValue,
       error: formattedErr,
     };
-    let serialized = safeStringify(record);
+    let serialized = redactSecrets(safeStringify(record));
     if (Buffer.byteLength(serialized, "utf-8") > MAX_INLINE_BYTES) {
       this.blobCounter += 1;
       const blobPath = path.join(
@@ -137,7 +153,8 @@ export class FlightRecorder {
         `blob_${this.pid}_${Date.now()}_${this.blobCounter}.bin`,
       );
       try {
-        fs.writeFileSync(blobPath, serialized, "utf-8");
+        fs.writeFileSync(blobPath, serialized, { encoding: "utf-8", mode: SECURE_FILE_MODE });
+        this._pruneOldBlobs();
         serialized = safeStringify({
           timestamp: record.timestamp,
           tier: 2,
@@ -160,23 +177,26 @@ export class FlightRecorder {
     if (this.ringBuffer.length > MAX_RING_BUFFER) {
       this.ringBuffer.shift();
     }
-    fs.appendFile(this.tier2File, line, "utf-8", () => undefined);
+    this._rotateFileIfNeeded(this.tier2File);
+    fs.appendFile(this.tier2File, line, { encoding: "utf-8", mode: SECURE_FILE_MODE }, () => undefined);
   }
 
   public lockCrashScene(source: string, error: unknown): string {
     const ts = new Date().toISOString().replace(/[:.]/g, "-");
     const crashPath = path.join(this.logsDir, `trace_crash_${this.pid}_${ts}.log`);
-    const fatalMeta = safeStringify({
-      timestamp: new Date().toISOString(),
-      crashSource: source,
-      error:
-        error instanceof Error
-          ? { name: error.name, message: error.message, stack: error.stack }
-          : String(error),
-    });
+    const fatalMeta = redactSecrets(
+      safeStringify({
+        timestamp: new Date().toISOString(),
+        crashSource: source,
+        error:
+          error instanceof Error
+            ? { name: error.name, message: error.message, stack: error.stack }
+            : String(error),
+      }),
+    );
     const content = `${this.ringBuffer.join("")}--- FATAL CRASH ---\n${fatalMeta}\n`;
     try {
-      fs.writeFileSync(crashPath, content, "utf-8");
+      fs.writeFileSync(crashPath, content, { encoding: "utf-8", mode: SECURE_FILE_MODE });
       this._pruneOldCrashFiles();
     } catch {
       // ignore disk failure on crash
@@ -184,21 +204,59 @@ export class FlightRecorder {
     return crashPath;
   }
 
-  private _rotateBoundaryIfNeeded(): void {
+  private _rotateFileIfNeeded(filePath: string): void {
     try {
-      if (!fs.existsSync(this.tier1File)) return;
-      const size = fs.statSync(this.tier1File).size;
+      if (!fs.existsSync(filePath)) return;
+      const size = fs.statSync(filePath).size;
       if (size < MAX_BOUNDARY_BYTES) return;
       for (let i = MAX_BOUNDARY_ARCHIVES - 1; i >= 1; i -= 1) {
-        const src = `${this.tier1File}.${i}`;
-        const dst = `${this.tier1File}.${i + 1}`;
+        const src = `${filePath}.${i}`;
+        const dst = `${filePath}.${i + 1}`;
         if (fs.existsSync(src)) {
           fs.renameSync(src, dst);
         }
       }
-      fs.renameSync(this.tier1File, `${this.tier1File}.1`);
+      fs.renameSync(filePath, `${filePath}.1`);
     } catch {
       // ignore rotation errors
+    }
+  }
+
+  private _pruneOldBlobs(): void {
+    try {
+      const files = fs
+        .readdirSync(this.logsDir)
+        .filter((f) => f.startsWith("blob_") && f.endsWith(".bin"))
+        .map((f) => {
+          const full = path.join(this.logsDir, f);
+          return { full, mtime: fs.statSync(full).mtimeMs };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+      for (let i = MAX_BLOBS; i < files.length; i += 1) {
+        fs.unlinkSync(files[i].full);
+      }
+    } catch {
+      // ignore prune error
+    }
+  }
+
+  private _pruneStalePidLogs(): void {
+    try {
+      const currentBoundaryPrefix = `boundary_${this.pid}.log`;
+      const currentTracePrefix = `trace_${this.pid}.log`;
+      for (const f of fs.readdirSync(this.logsDir)) {
+        const isBoundary = f.startsWith("boundary_") && f.includes(".log");
+        const isTrace = f.startsWith("trace_") && !f.startsWith("trace_crash_") && f.includes(".log");
+        if (!isBoundary && !isTrace) continue;
+        if (f.startsWith(currentBoundaryPrefix) || f.startsWith(currentTracePrefix)) continue;
+        try {
+          fs.unlinkSync(path.join(this.logsDir, f));
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore prune error
     }
   }
 

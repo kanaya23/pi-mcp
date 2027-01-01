@@ -126,10 +126,12 @@ export function probeDeviceHealth(baseUrl: string, timeoutMs = 1_500): Promise<H
   });
 }
 
+export const MAX_RPC_RESPONSE_BYTES = 32 * 1024 * 1024;
+
 export function proxyMcpRpc(
   baseUrl: string,
   rpcPayload: Record<string, unknown>,
-  opts: { bearerToken?: string; timeoutMs?: number; sessionId?: string } = {},
+  opts: { bearerToken?: string; timeoutMs?: number; sessionId?: string; maxResponseBytes?: number } = {},
 ): Promise<{ status: number; body: Record<string, unknown> | null }> {
   return new Promise((resolve, reject) => {
     let urlObj: URL;
@@ -164,9 +166,30 @@ export function proxyMcpRpc(
         headers,
       },
       (res) => {
+        const maxBytes = opts.maxResponseBytes ?? MAX_RPC_RESPONSE_BYTES;
+        let totalBytes = 0;
+        let aborted = false;
         const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("data", (c: Buffer) => {
+          if (aborted) return;
+          totalBytes += c.length;
+          if (totalBytes > maxBytes) {
+            aborted = true;
+            const err = new Error(`Remote device response exceeded maximum allowed size (${maxBytes} bytes).`);
+            res.destroy();
+            req.destroy();
+            reject(err);
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on("error", (err) => {
+          if (aborted) return;
+          aborted = true;
+          reject(err);
+        });
         res.on("end", () => {
+          if (aborted) return;
           const status = res.statusCode ?? 0;
           const text = Buffer.concat(chunks).toString("utf-8").trim();
           if (!text) {

@@ -83,6 +83,14 @@ function stripQuotes(s: string): string {
   return trimmed;
 }
 
+function safeIsFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function safeReaddir(dir: string): fs.Dirent[] {
   try {
     return fs.readdirSync(dir, { withFileTypes: true });
@@ -96,7 +104,7 @@ function collectSkillDir(containerDir: string, source: SkillSource, out: SkillSu
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const baseDir = path.join(containerDir, entry.name);
     const skillPath = path.join(baseDir, "SKILL.md");
-    if (!fs.existsSync(skillPath) || !fs.statSync(skillPath).isFile()) continue;
+    if (!safeIsFile(skillPath)) continue;
     try {
       const raw = fs.readFileSync(skillPath, "utf-8");
       const meta = parseSkillFrontmatter(raw, entry.name);
@@ -162,7 +170,7 @@ export class SkillRegistry {
       if (!pluginEntry.isDirectory() || pluginEntry.name.startsWith(".")) continue;
       const pluginSkillsDir = path.join(pluginsDir, pluginEntry.name, "skills");
       const directSkill = path.join(pluginSkillsDir, "SKILL.md");
-      if (fs.existsSync(directSkill) && fs.statSync(directSkill).isFile()) {
+      if (safeIsFile(directSkill)) {
         try {
           const raw = fs.readFileSync(directSkill, "utf-8");
           const meta = parseSkillFrontmatter(raw, pluginEntry.name);
@@ -219,15 +227,28 @@ export class SkillRegistry {
       const rel = referencePath.trim().replace(/^[/\\]+/, "");
       const candidate = path.resolve(skill.baseDir, rel);
       const baseResolved = path.resolve(skill.baseDir);
-      const cmpBase = process.platform === "win32" ? baseResolved.toLowerCase() : baseResolved;
-      const cmpCand = process.platform === "win32" ? candidate.toLowerCase() : candidate;
-      if (cmpCand !== cmpBase && !cmpCand.startsWith(cmpBase + path.sep)) {
+      let baseReal = baseResolved;
+      try {
+        baseReal = fs.realpathSync(baseResolved);
+      } catch {
+        baseReal = baseResolved;
+      }
+      let candReal = candidate;
+      try {
+        candReal = fs.realpathSync(candidate);
+      } catch {
+        candReal = candidate;
+      }
+      const cmpBase = process.platform === "win32" ? baseReal.toLowerCase() : baseReal;
+      const cmpCand = process.platform === "win32" ? candReal.toLowerCase() : candReal;
+      const prefix = cmpBase.endsWith(path.sep) ? cmpBase : cmpBase + path.sep;
+      if (cmpCand !== cmpBase && !cmpCand.startsWith(prefix)) {
         throw new Error(`Reference path '${referencePath}' escapes skill directory '${skill.name}'.`);
       }
-      if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+      if (!safeIsFile(candReal)) {
         throw new Error(`Skill reference file not found: ${referencePath}`);
       }
-      targetFile = candidate;
+      targetFile = candReal;
     }
 
     const content = fs.readFileSync(targetFile, "utf-8");
@@ -473,7 +494,7 @@ export class SkillRegistry {
     let cur = path.resolve(startDir);
     for (let i = 0; i <= maxLevels; i += 1) {
       const candidate = path.join(cur, filename);
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      if (safeIsFile(candidate)) {
         return candidate;
       }
       const parent = path.dirname(cur);

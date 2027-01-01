@@ -42,6 +42,20 @@ const MAX_EPHEMERAL_SHOT_BYTES = 32 * 1024 * 1024;
 const MAX_EPHEMERAL_FILE_ITEMS = 8;
 const MAX_EPHEMERAL_FILE_BYTES = 500 * 1024 * 1024;
 const SHOT_STREAM_HIGH_WATER_MARK = 1024 * 1024; // 1 MB chunks for fast video streaming
+const DEFAULT_MAX_MCP_BODY_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_FORM_BODY_BYTES = 128 * 1024;
+const MAX_ACTIVITY_ARGS_JSON_CHARS = 12_000;
+const ARGS_TRUNCATION_SUFFIX = "... [truncated]";
+const PAIR_COOKIE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const MAX_PAIR_COOKIES = 200;
+const DISALLOWED_REDIRECT_SCHEMES = new Set([
+  "javascript:",
+  "data:",
+  "vbscript:",
+  "file:",
+  "blob:",
+  "about:",
+]);
 const SHOT_ROUTE_RE =
   /^\/shot\/([A-Za-z0-9_-]{20,64})\.(png|jpg|jpeg|webp|gif|bmp|mp4|webm|mov|mkv|avi|m4v)$/i;
 
@@ -56,6 +70,28 @@ interface EphemeralShot {
   createdAt: number;
   expiresAt: number;
   coveredRanges?: Array<[number, number]>;
+  inFlight?: boolean;
+}
+
+export class PayloadTooLargeError extends Error {
+  public readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    super(`Request body exceeds maximum allowed size (${maxBytes} bytes).`);
+    this.name = "PayloadTooLargeError";
+    this.maxBytes = maxBytes;
+  }
+}
+
+export function capArgsJson(args: unknown, maxChars = MAX_ACTIVITY_ARGS_JSON_CHARS): string {
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(args, null, 2) ?? "";
+  } catch {
+    serialized = String(args ?? "");
+  }
+  if (serialized.length <= maxChars) return serialized;
+  const sliceLen = Math.max(0, maxChars - ARGS_TRUNCATION_SUFFIX.length);
+  return serialized.slice(0, sliceLen) + ARGS_TRUNCATION_SUFFIX;
 }
 
 export function parseByteRange(
@@ -270,13 +306,40 @@ function parseBasicAuth(authHeader: string): [string, string] | null {
   }
 }
 
-function readRequestBody(req: http.IncomingMessage): Promise<Buffer> {
-  return new Promise((resolve) => {
+function readRequestBody(
+  req: http.IncomingMessage,
+  maxBytes = DEFAULT_MAX_MCP_BODY_BYTES,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const declaredLen = Number(req.headers["content-length"]);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      req.resume();
+      reject(new PayloadTooLargeError(maxBytes));
+      return;
+    }
     const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", () => resolve(Buffer.concat(chunks)));
-    req.on("aborted", () => resolve(Buffer.concat(chunks)));
+    let totalBytes = 0;
+    let settled = false;
+    const finish = (buf: Buffer) => {
+      if (settled) return;
+      settled = true;
+      resolve(buf);
+    };
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        req.resume();
+        reject(new PayloadTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => finish(Buffer.concat(chunks)));
+    req.on("error", () => finish(Buffer.concat(chunks)));
+    req.on("aborted", () => finish(Buffer.concat(chunks)));
   });
 }
 
@@ -299,7 +362,7 @@ export class PiMCPServer {
   private readonly sessionAllowedDirs = new Set<string>();
   private readonly sessionCreatedFiles = new Set<string>();
   private readonly activities: ActivityEntry[] = [];
-  private readonly pairCookies = new Set<string>();
+  private readonly pairCookies = new Map<string, number>();
   private readonly ephemeralShots = new Map<string, EphemeralShot>();
   private readonly httpServer: http.Server;
   private readonly remoteListeners = new Map<
@@ -337,12 +400,7 @@ export class PiMCPServer {
 
     this.httpServer = http.createServer((req, res) => {
       this._handleRequest(req, res).catch((err) => {
-        if (!res.headersSent) {
-          this._sendJson(req, res, 500, {
-            error: "internal_error",
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
+        this._handleRequestError(req, res, err);
       });
     });
 
@@ -376,6 +434,7 @@ export class PiMCPServer {
     this.approvals.cancelAll("Pi-MCP Mediator stopped.");
     this.sseStreams.clear();
     this.sseStreamsBySession.clear();
+    this.pairCookies.clear();
     for (const tok of Array.from(this.ephemeralShots.keys())) {
       this._deleteEphemeralShot(tok);
     }
@@ -437,12 +496,7 @@ export class PiMCPServer {
     await this.stopRemoteListener(mode);
     const srv = http.createServer((req, res) => {
       this._handleRequest(req, res, mode).catch((err) => {
-        if (!res.headersSent) {
-          this._sendJson(req, res, 500, {
-            error: "internal_error",
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
+        this._handleRequestError(req, res, err);
       });
     });
     srv.on("connection", (socket) => socket.on("error", () => undefined));
@@ -507,6 +561,7 @@ export class PiMCPServer {
 
   public bumpWorkspaceEpoch(): number {
     this.workspaceEpoch += 1;
+    this.approvals.cancelAll("Workspace changed; pending approval canceled.");
     this.sessionEstablished = false;
     this.sessionAllowedDirs.clear();
     this.sessionCreatedFiles.clear();
@@ -537,6 +592,7 @@ export class PiMCPServer {
       return this.workspaceEpoch;
     }
     this.workspaceEpoch += 1;
+    this.approvals.cancelAll("Session reset; pending approval canceled.");
     this.sessionEstablished = false;
     this.deviceRegistry.clearAllEstablished();
     this.sessionAllowedDirs.clear();
@@ -1074,6 +1130,16 @@ export class PiMCPServer {
     }
 
     const isPartial = parsedRange !== null;
+    if (consumeOnFinish && !isPartial) {
+      if (shot.inFlight) {
+        this._sendJson(req, res, 410, {
+          error: "gone",
+          message: "Media download is already in progress.",
+        });
+        return;
+      }
+      shot.inFlight = true;
+    }
     const start = isPartial ? parsedRange.start : 0;
     const end = isPartial ? parsedRange.end : Math.max(0, totalSize - 1);
     const sendLength = totalSize === 0 ? 0 : end - start + 1;
@@ -1112,8 +1178,16 @@ export class PiMCPServer {
     };
 
     if (consumeOnFinish) {
+      res.once("close", () => {
+        if (!isPartial && !res.writableFinished && this.ephemeralShots.get(token) === shot) {
+          shot.inFlight = false;
+        }
+      });
       res.once("finish", () => {
         if (!res.writableFinished || (res.statusCode !== 200 && res.statusCode !== 206)) {
+          if (!isPartial && this.ephemeralShots.get(token) === shot) {
+            shot.inFlight = false;
+          }
           recordTransfer(false, true);
           return;
         }
@@ -1241,15 +1315,122 @@ export class PiMCPServer {
     );
   }
 
+  private _handleRequestError(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    err: unknown,
+  ): void {
+    if (err instanceof PayloadTooLargeError) {
+      if (!res.headersSent) {
+        this._sendJson(
+          req,
+          res,
+          413,
+          {
+            error: "payload_too_large",
+            message: err.message,
+          },
+          { Connection: "close" },
+        );
+      }
+      return;
+    }
+    if (!res.headersSent) {
+      this._sendJson(req, res, 500, {
+        error: "internal_error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private _prunePairCookies(now = Date.now()): void {
+    for (const [token, expiresAt] of this.pairCookies.entries()) {
+      if (expiresAt <= now) {
+        this.pairCookies.delete(token);
+      }
+    }
+    while (this.pairCookies.size > MAX_PAIR_COOKIES) {
+      const oldest = this.pairCookies.keys().next().value;
+      if (oldest === undefined) break;
+      this.pairCookies.delete(oldest);
+    }
+  }
+
+  private _validateAuthorizeRequest(
+    clientId: string,
+    redirectUri: string,
+    requireRedirectUri: boolean,
+  ): { ok: true } | { ok: false; error: string; message: string } {
+    if (!clientId || !Object.prototype.hasOwnProperty.call(this.oauth.clients, clientId)) {
+      return {
+        ok: false,
+        error: "invalid_client",
+        message: "Unknown or unregistered client_id.",
+      };
+    }
+    const client = this.oauth.clients[clientId];
+    if (!redirectUri) {
+      if (requireRedirectUri) {
+        return {
+          ok: false,
+          error: "invalid_request",
+          message: "Missing redirect_uri.",
+        };
+      }
+      return { ok: true };
+    }
+    let parsedUri: URL;
+    try {
+      parsedUri = new URL(redirectUri);
+    } catch {
+      return {
+        ok: false,
+        error: "invalid_request",
+        message: "Invalid redirect_uri URL.",
+      };
+    }
+    if (DISALLOWED_REDIRECT_SCHEMES.has(parsedUri.protocol)) {
+      return {
+        ok: false,
+        error: "invalid_request",
+        message: "Disallowed redirect_uri scheme.",
+      };
+    }
+    const registered = Array.isArray(client.redirect_uris) ? client.redirect_uris : [];
+    if (registered.length > 0) {
+      if (!registered.includes(redirectUri)) {
+        return {
+          ok: false,
+          error: "invalid_request",
+          message: "redirect_uri is not registered for this client.",
+        };
+      }
+      return { ok: true };
+    }
+    if (parsedUri.protocol !== "http:" && parsedUri.protocol !== "https:") {
+      return {
+        ok: false,
+        error: "invalid_request",
+        message: "Only http: and https: redirect_uri schemes are allowed for clients without registered redirect_uris.",
+      };
+    }
+    return { ok: true };
+  }
+
   private _hasValidPairCookie(req: http.IncomingMessage): boolean {
+    const now = Date.now();
+    this._prunePairCookies(now);
     const cookieHeader = String(req.headers.cookie || "");
     for (const part of cookieHeader.split(";")) {
       const idx = part.indexOf("=");
       if (idx < 0) continue;
       const k = part.slice(0, idx).trim();
       const v = part.slice(idx + 1).trim();
-      if (k === "pi_pair_session" && this.pairCookies.has(v)) {
-        return true;
+      if (k === "pi_pair_session") {
+        const exp = this.pairCookies.get(v);
+        if (exp !== undefined && exp > now) {
+          return true;
+        }
       }
     }
     return false;
@@ -1384,6 +1565,14 @@ export class PiMCPServer {
         parsed.searchParams.forEach((v, k) => {
           qs[k] = v;
         });
+        const check = this._validateAuthorizeRequest(qs.client_id || "", qs.redirect_uri || "", false);
+        if (!check.ok) {
+          this._sendJson(req, res, 400, {
+            error: check.error,
+            message: check.message,
+          });
+          return;
+        }
         const page = this.oauth.renderConsentPage(qs);
         this._sendBytes(req, res, 200, page, "text/html; charset=utf-8");
         return;
@@ -1455,9 +1644,24 @@ export class PiMCPServer {
     if (req.method === "DELETE") {
       if (pathname === "/mcp") {
         if (!(await this._requireAuth(req, res, listenerMode))) return;
-        const sid = String(req.headers["mcp-session-id"] || "");
+        const sid = String(req.headers["mcp-session-id"] || "").trim();
         if (sid) {
           this.sessions.delete(sid);
+          this.sessionDefaultAgent.delete(sid);
+          const streams = this.sseStreamsBySession.get(sid);
+          if (streams) {
+            for (const s of Array.from(streams)) {
+              this.sseStreams.delete(s);
+              if (!s.destroyed && !s.writableEnded) {
+                try {
+                  s.end();
+                } catch {
+                  // ignore socket close
+                }
+              }
+            }
+            this.sseStreamsBySession.delete(sid);
+          }
         }
         this._sendBytes(req, res, 204, Buffer.alloc(0), "text/plain");
         return;
@@ -1468,7 +1672,7 @@ export class PiMCPServer {
 
     if (req.method === "POST") {
       if (pathname === "/oauth/register") {
-        const raw = (await readRequestBody(req)).toString("utf-8") || "{}";
+        const raw = (await readRequestBody(req, DEFAULT_MAX_FORM_BODY_BYTES)).toString("utf-8") || "{}";
         let body: Record<string, unknown>;
         try {
           body = JSON.parse(raw) as Record<string, unknown>;
@@ -1482,15 +1686,25 @@ export class PiMCPServer {
       }
 
       if (pathname === "/oauth/authorize") {
-        const raw = (await readRequestBody(req)).toString("utf-8");
+        const raw = (await readRequestBody(req, DEFAULT_MAX_FORM_BODY_BYTES)).toString("utf-8");
         const sp = new URLSearchParams(raw);
         const form: Record<string, string> = {};
         sp.forEach((v, k) => {
           form[k] = v;
         });
+        const clientId = form.client_id || "";
         const redirectUri = form.redirect_uri || "";
         const state = form.state || "";
         const decision = form.decision || "deny";
+
+        const check = this._validateAuthorizeRequest(clientId, redirectUri, decision === "approve");
+        if (!check.ok) {
+          this._sendJson(req, res, 400, {
+            error: check.error,
+            message: check.message,
+          });
+          return;
+        }
 
         if (decision !== "approve") {
           if (redirectUri) {
@@ -1521,7 +1735,7 @@ export class PiMCPServer {
       }
 
       if (pathname === "/oauth/token") {
-        const raw = (await readRequestBody(req)).toString("utf-8");
+        const raw = (await readRequestBody(req, DEFAULT_MAX_FORM_BODY_BYTES)).toString("utf-8");
         const ctype = String(req.headers["content-type"] || "");
         const form: Record<string, string> = {};
         if (ctype.includes("application/json")) {
@@ -1551,7 +1765,7 @@ export class PiMCPServer {
       }
 
       if (pathname === "/pair/unlock") {
-        const raw = (await readRequestBody(req)).toString("utf-8");
+        const raw = (await readRequestBody(req, DEFAULT_MAX_FORM_BODY_BYTES)).toString("utf-8");
         const sp = new URLSearchParams(raw);
         const password = sp.get("password") || "";
         if (!this.oauth.verifyAdminPassword(password)) {
@@ -1565,7 +1779,9 @@ export class PiMCPServer {
           return;
         }
         const sid = crypto.randomBytes(24).toString("base64url");
-        this.pairCookies.add(sid);
+        const now = Date.now();
+        this.pairCookies.set(sid, now + PAIR_COOKIE_TTL_MS);
+        this._prunePairCookies(now);
         const isHttps = String(req.headers["x-forwarded-proto"] || "").includes("https") || origin.startsWith("https://");
         const cookie = `pi_pair_session=${sid}; Path=/pair; HttpOnly; SameSite=Strict${isHttps ? "; Secure" : ""}`;
         this._sendBytes(req, res, 303, Buffer.alloc(0), "text/plain", {
@@ -1585,7 +1801,7 @@ export class PiMCPServer {
           this._sendJson(req, res, 400, { error: "not_controller", message: "Switch this Pi-MCP instance to Controller role first." });
           return;
         }
-        const raw = (await readRequestBody(req)).toString("utf-8");
+        const raw = (await readRequestBody(req, DEFAULT_MAX_FORM_BODY_BYTES)).toString("utf-8");
         let code = "";
         try {
           const parsedBody = JSON.parse(raw || "{}") as { code?: string };
@@ -1625,7 +1841,7 @@ export class PiMCPServer {
     _listenerMode?: "tailscale" | "lan",
   ): Promise<void> {
     const isProxiedHop = String(req.headers["x-pi-mcp-hop"] || "") === "1";
-    const raw = (await readRequestBody(req)).toString("utf-8");
+    const raw = (await readRequestBody(req, DEFAULT_MAX_MCP_BODY_BYTES)).toString("utf-8");
     this.recorder?.boundary("http_ingress", {
       method: req.method,
       path: req.url,
@@ -1654,7 +1870,19 @@ export class PiMCPServer {
 
     if (Array.isArray(payload)) {
       const results = await Promise.all(
-        payload.map((item) => this._dispatchRpc(item as Record<string, unknown>, isProxiedHop, transportSid)),
+        payload.map((item) => {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            return Promise.resolve({
+              response: {
+                jsonrpc: "2.0",
+                id: null,
+                error: { code: -32600, message: "Invalid Request" },
+              },
+              headers: {} as Record<string, string>,
+            });
+          }
+          return this._dispatchRpc(item as Record<string, unknown>, isProxiedHop, transportSid);
+        }),
       );
       const responses: unknown[] = [];
       const extraHeaders: Record<string, string> = {};
@@ -1758,7 +1986,7 @@ export class PiMCPServer {
           timestamp: tsNow(),
           toolName,
           summary: summarizeArgs(toolName, toolArgs),
-          argsJson: JSON.stringify(toolArgs, null, 2),
+          argsJson: capArgsJson(toolArgs),
           outcome: "pending",
           deviceId: targetRec.peer.id,
           deviceName: targetRec.peer.name,
@@ -1902,7 +2130,7 @@ export class PiMCPServer {
             timestamp: tsNow(),
             toolName,
             summary: summarizeArgs(toolName, toolArgs),
-            argsJson: JSON.stringify(toolArgs, null, 2),
+            argsJson: capArgsJson(toolArgs),
             outcome: "blocked",
             durationMs: 0,
             detail: `Unknown agent_id '${requestedAgentId}'.`,
@@ -1943,7 +2171,7 @@ export class PiMCPServer {
           timestamp: tsNow(),
           toolName,
           summary: summarizeArgs(toolName, toolArgs),
-          argsJson: JSON.stringify(toolArgs, null, 2),
+          argsJson: capArgsJson(toolArgs),
           outcome: "blocked",
           durationMs: 0,
           detail: "Blocked until establish() runs for the current session.",
@@ -2154,7 +2382,7 @@ export class PiMCPServer {
       timestamp: tsNow(),
       toolName,
       summary,
-      argsJson: JSON.stringify(toolArgs, null, 2),
+      argsJson: capArgsJson(toolArgs),
       outcome: "pending",
       deviceId: "local",
       deviceName: "This PC",
@@ -2179,6 +2407,9 @@ export class PiMCPServer {
     });
 
     if (evaluation.action === "ask") {
+      const startEpoch = this.workspaceEpoch;
+      const startAgentId = agent?.id;
+      const startAgentEstablished = agent?.established;
       const decision = await this.approvals.requestApproval(
         toolName,
         toolArgs,
@@ -2189,10 +2420,16 @@ export class PiMCPServer {
         evaluation.allowScopeDir,
         agent ? { agentId: agent.id, agentName: agent.name } : undefined,
       );
-      if (!decision.approved) {
-        const reasonMsg = decision.note
-          ? `Denied by user in Pi-MCP Mediator: ${decision.note}`
-          : "Denied by user in Pi-MCP Mediator.";
+      const isStale =
+        this.workspaceEpoch !== startEpoch ||
+        (Boolean(startAgentId) && !this.agents.has(startAgentId!)) ||
+        (Boolean(agent) && Boolean(startAgentEstablished) && !agent!.established);
+      if (!decision.approved || isStale) {
+        const reasonMsg = isStale
+          ? "Approval canceled: session or workspace changed before execution."
+          : decision.note
+            ? `Denied by user in Pi-MCP Mediator: ${decision.note}`
+            : "Denied by user in Pi-MCP Mediator.";
         this._updateActivity(actId, {
           outcome: "denied",
           durationMs: Date.now() - started,
@@ -2310,7 +2547,25 @@ export class PiMCPServer {
 
         const childAgentId =
           typeof childArgs.agent_id === "string" ? childArgs.agent_id.trim() : "";
-        const childAgent = childAgentId ? this.agents.get(childAgentId) || agent : agent;
+        if (childAgentId && !this.agents.has(childAgentId)) {
+          results[idx] = {
+            name: childName,
+            elapsedMs: Date.now() - itemStart,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text:
+                    `Unknown or closed agent_id '${childAgentId}'. ` +
+                    'Call `establish` with `{}` (or `{ name: "..." }`) first to receive a valid `agent_id`.',
+                },
+              ],
+            },
+          };
+          continue;
+        }
+        const childAgent = childAgentId ? this.agents.get(childAgentId) : agent;
         const res = await this._executeSingleGatedTool(childName, childArgs, childAgent);
         results[idx] = {
           name: childName,

@@ -1,8 +1,69 @@
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { InstallMode, UpdateChannel, UpdateState } from "../shared/types";
+
+export function parseSha256Sums(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = line.match(/^([a-fA-F0-9]{64})\s+[* ]?(.+)$/);
+    if (!match) continue;
+    const digest = match[1].toLowerCase();
+    const rawFile = match[2].trim();
+    const baseName = path.posix.basename(rawFile.replace(/\\/g, "/")).toLowerCase();
+    if (baseName) {
+      out.set(baseName, digest);
+    }
+  }
+  return out;
+}
+
+export function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+export async function fetchReleaseSha256Sums(
+  tag: string,
+  currentVersion: string,
+): Promise<Map<string, string> | null> {
+  if (!tag) return null;
+  const url = `https://github.com/${GITHUB_REPO}/releases/download/${encodeURIComponent(tag)}/SHA256SUMS.txt`;
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": `Pi-MCP-Mediator/${currentVersion}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    const map = parseSha256Sums(text);
+    return map.size > 0 ? map : null;
+  } catch {
+    return null;
+  }
+}
+
+function getLocalBinaryPath(installMode: InstallMode): string {
+  if (process.platform === "win32" && installMode === "portable-win") {
+    return (
+      process.env.PORTABLE_EXECUTABLE_FILE ||
+      (/pi-mcp.*\.exe$/i.test(path.basename(process.execPath)) ? process.execPath : "")
+    );
+  }
+  if (process.platform === "linux" && installMode === "appimage-linux") {
+    return process.env.APPIMAGE || "";
+  }
+  return "";
+}
 
 const GITHUB_REPO = "kanaya23/pi-mcp";
 const RELEASES_ATOM = `https://github.com/${GITHUB_REPO}/releases.atom`;
@@ -265,7 +326,7 @@ export async function checkUpstreamUpdate(
       const xml = await atomRes.text();
       const parsed = parseReleasesAtom(xml);
       if (parsed.length > 0) {
-        return evaluateReleasesForChannel(
+        const evaluated = evaluateReleasesForChannel(
           currentVersion,
           channel,
           parsed,
@@ -273,6 +334,53 @@ export async function checkUpstreamUpdate(
           Boolean(process.env.APPIMAGE),
           installMode,
         );
+        if (evaluated.status === "available" && evaluated.assetUrl) {
+          let assetMissing = false;
+          try {
+            const headRes = await fetch(evaluated.assetUrl, {
+              method: "HEAD",
+              headers,
+              signal: AbortSignal.timeout(8_000),
+            });
+            if (headRes.status === 404) {
+              assetMissing = true;
+            }
+          } catch {
+            // Transient HEAD error: keep atom evaluation result
+          }
+          if (!assetMissing) {
+            return evaluated;
+          }
+          // Fall through to REST API below when the asset returns 404 (mid-CI build)
+        } else if (
+          evaluated.status === "up-to-date" &&
+          evaluated.latestTag &&
+          evaluated.assetName &&
+          (installMode === "portable-win" || installMode === "appimage-linux")
+        ) {
+          const localBin = getLocalBinaryPath(installMode);
+          if (localBin && fs.existsSync(localBin)) {
+            try {
+              const sums = await fetchReleaseSha256Sums(evaluated.latestTag, base.currentVersion);
+              const expectedHash = sums?.get(evaluated.assetName.toLowerCase());
+              if (expectedHash) {
+                const actualHash = await computeFileSha256(localBin);
+                if (actualHash !== expectedHash) {
+                  return {
+                    ...evaluated,
+                    status: "available",
+                    message: `Updated build available for v${evaluated.latestVersion}`,
+                  };
+                }
+              }
+            } catch {
+              // Ignore checksum check failure during up-to-date probe
+            }
+          }
+          return evaluated;
+        } else {
+          return evaluated;
+        }
       }
     }
   } catch {
@@ -304,7 +412,7 @@ export async function checkUpstreamUpdate(
       };
     }
     const releases = (await res.json()) as GithubRelease[];
-    return evaluateReleasesForChannel(
+    const evaluated = evaluateReleasesForChannel(
       currentVersion,
       channel,
       releases,
@@ -312,6 +420,14 @@ export async function checkUpstreamUpdate(
       Boolean(process.env.APPIMAGE),
       installMode,
     );
+    if (evaluated.status === "available" && !evaluated.assetUrl && evaluated.latestTag) {
+      return {
+        ...evaluated,
+        status: "up-to-date",
+        message: "Release build still in progress...",
+      };
+    }
+    return evaluated;
   } catch (err) {
     return {
       ...base,
@@ -328,41 +444,89 @@ export function buildWindowsSwapScript(opts: {
   dstPath: string;
   logPath: string;
   expectedSize: number;
+  expectedSha256?: string;
 }): string {
   const esc = (s: string) => s.replace(/'/g, "''");
+  const expectedSha256 = (opts.expectedSha256 || "").trim().toLowerCase();
   return [
     `$ErrorActionPreference = 'Stop'`,
     `$pidToWait = ${opts.pidToWait}`,
     `$src = '${esc(opts.srcPath)}'`,
     `$dst = '${esc(opts.dstPath)}'`,
+    `$bak = "$dst.bak"`,
+    `$new = "$dst.new"`,
     `$log = '${esc(opts.logPath)}'`,
     `$expectedSize = ${opts.expectedSize}`,
+    `$expectedSha256 = '${esc(expectedSha256)}'`,
     `function Log($m) { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format 's') + "] " + $m) -ErrorAction SilentlyContinue }`,
+    `function Wait-FileUnlocked($p, $maxTries) {`,
+    `  for ($t = 0; $t -lt $maxTries; $t++) {`,
+    `    if (-not (Test-Path -LiteralPath $p)) { return $true }`,
+    `    try {`,
+    `      $fs = [System.IO.File]::Open($p, 'Open', 'ReadWrite', 'None')`,
+    `      $fs.Close()`,
+    `      return $true`,
+    `    } catch {`,
+    `      Start-Sleep -Milliseconds 250`,
+    `    }`,
+    `  }`,
+    `  return $false`,
+    `}`,
     `Log "Updater started (waiting for PID $pidToWait -> $dst, expected $expectedSize bytes)"`,
     `for ($i = 0; $i -lt 80; $i++) {`,
     `  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }`,
     `  Start-Sleep -Milliseconds 250`,
     `}`,
-    `Start-Sleep -Milliseconds 800`,
+    `Start-Sleep -Milliseconds 600`,
+    `if (-not (Wait-FileUnlocked $dst 40)) {`,
+    `  Log "Warning: target file still locked after wait window: $dst"`,
+    `}`,
     `$swapped = $false`,
     `for ($attempt = 1; $attempt -le 40; $attempt++) {`,
     `  try {`,
     `    if (-not (Test-Path -LiteralPath $src)) { Log "Source missing: $src"; break }`,
-    `    Copy-Item -LiteralPath $src -Destination $dst -Force`,
+    `    if (Test-Path -LiteralPath $dst) {`,
+    `      Copy-Item -LiteralPath $src -Destination $new -Force`,
+    `      $stagedSize = (Get-Item -LiteralPath $new).Length`,
+    `      if ($stagedSize -ne $expectedSize) { throw "Size mismatch after staging ($stagedSize != $expectedSize)" }`,
+    `      if ($expectedSha256 -ne '') {`,
+    `        $stagedHash = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash.ToLowerInvariant()`,
+    `        if ($stagedHash -ne $expectedSha256) { throw "SHA-256 mismatch after staging ($stagedHash != $expectedSha256)" }`,
+    `      }`,
+    `      [System.IO.File]::Replace($new, $dst, $bak)`,
+    `    } else {`,
+    `      Copy-Item -LiteralPath $src -Destination $dst -Force`,
+    `    }`,
     `    $actualSize = (Get-Item -LiteralPath $dst).Length`,
     `    if ($actualSize -ne $expectedSize) { throw "Size mismatch after copy ($actualSize != $expectedSize)" }`,
+    `    if ($expectedSha256 -ne '') {`,
+    `      $actualHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()`,
+    `      if ($actualHash -ne $expectedSha256) { throw "SHA-256 mismatch after swap ($actualHash != $expectedSha256)" }`,
+    `    }`,
     `    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue`,
     `    $swapped = $true`,
     `    Log "Swap succeeded on attempt $attempt ($actualSize bytes)"`,
     `    break`,
     `  } catch {`,
+    `    Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue`,
     `    Log "Attempt $attempt failed: $($_.Exception.Message)"`,
     `    Start-Sleep -Milliseconds 350`,
     `  }`,
     `}`,
     `if ($swapped) {`,
     `  Log "Relaunching $dst"`,
-    `  Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)`,
+    `  $proc = Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst) -PassThru`,
+    `  Start-Sleep -Milliseconds 2500`,
+    `  if ($proc -and $proc.HasExited -and $proc.ExitCode -ne 0 -and (Test-Path -LiteralPath $bak)) {`,
+    `    Log "New binary exited immediately with code $($proc.ExitCode); rolling back from $bak"`,
+    `    try {`,
+    `      Wait-FileUnlocked $dst 20 | Out-Null`,
+    `      Copy-Item -LiteralPath $bak -Destination $dst -Force`,
+    `      Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)`,
+    `    } catch {`,
+    `      Log "Rollback failed: $($_.Exception.Message)"`,
+    `    }`,
+    `  }`,
     `} else {`,
     `  Log "Swap failed; launching downloaded binary $src"`,
     `  if (Test-Path -LiteralPath $src) { Start-Process -FilePath $src }`,
@@ -448,11 +612,17 @@ export async function downloadAndApplyUpdate(
   if (res.body && typeof res.body.getReader === "function") {
     const reader = res.body.getReader();
     const outStream = fs.createWriteStream(partPath);
+    let streamError: Error | null = null;
+    outStream.on("error", (err) => {
+      streamError = err instanceof Error ? err : new Error(String(err));
+    });
     let received = 0;
     let lastPct = -1;
     try {
       while (true) {
+        if (streamError) throw streamError;
         const { done, value } = await reader.read();
+        if (streamError) throw streamError;
         if (done) break;
         if (value) {
           outStream.write(Buffer.from(value));
@@ -467,10 +637,24 @@ export async function downloadAndApplyUpdate(
         }
       }
       await new Promise<void>((resolve, reject) => {
-        outStream.on("error", reject);
-        outStream.end(() => resolve());
+        if (streamError) {
+          reject(streamError);
+          return;
+        }
+        outStream.once("error", reject);
+        outStream.end(() => {
+          if (streamError) {
+            reject(streamError);
+          } else {
+            resolve();
+          }
+        });
       });
+      if (totalBytes > 0 && received !== totalBytes) {
+        throw new Error(`Incomplete download for ${state.assetName} (${received} != ${totalBytes} bytes).`);
+      }
     } catch (err) {
+      await reader.cancel().catch(() => undefined);
       outStream.destroy();
       try {
         fs.unlinkSync(partPath);
@@ -481,9 +665,31 @@ export async function downloadAndApplyUpdate(
     }
   } else {
     const buf = Buffer.from(await res.arrayBuffer());
+    if (totalBytes > 0 && buf.byteLength !== totalBytes) {
+      throw new Error(`Incomplete download for ${state.assetName} (${buf.byteLength} != ${totalBytes} bytes).`);
+    }
     fs.writeFileSync(partPath, buf);
   }
   fs.renameSync(partPath, downloadedPath);
+
+  let expectedSha256 = "";
+  const sums = await fetchReleaseSha256Sums(state.latestTag, state.currentVersion);
+  const manifestDigest = sums?.get(state.assetName.toLowerCase());
+  if (manifestDigest) {
+    const actualDigest = await computeFileSha256(downloadedPath);
+    if (actualDigest !== manifestDigest) {
+      try {
+        fs.unlinkSync(downloadedPath);
+      } catch {
+        // ignore
+      }
+      throw new Error(
+        `SHA-256 verification failed for ${state.assetName} (expected ${manifestDigest}, got ${actualDigest}).`,
+      );
+    }
+    expectedSha256 = manifestDigest;
+  }
+
   onProgress?.(100);
 
   if (process.platform === "win32") {
@@ -513,6 +719,7 @@ export async function downloadAndApplyUpdate(
       dstPath: targetExe,
       logPath,
       expectedSize,
+      expectedSha256,
     });
     fs.writeFileSync(scriptPath, `\ufeff${ps}`, "utf-8");
     const method = launchWindowsDetachedOutsideJob(scriptPath, logPath);
@@ -524,24 +731,38 @@ export async function downloadAndApplyUpdate(
     const appImagePath = process.env.APPIMAGE || "";
     if (appImagePath && /\.appimage$/i.test(state.assetName)) {
       const staged = `${appImagePath}.new`;
+      const backup = `${appImagePath}.bak`;
+      fs.copyFileSync(appImagePath, backup);
       fs.copyFileSync(downloadedPath, staged);
       fs.chmodSync(staged, 0o755);
       fs.renameSync(staged, appImagePath);
-      const child = spawn(appImagePath, ["--no-sandbox"], {
-        detached: true,
-        stdio: "ignore",
-      });
+      const child = spawn(
+        "/bin/sh",
+        [
+          "-c",
+          'while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec "$2" --no-sandbox',
+          "_",
+          String(process.pid),
+          appImagePath,
+        ],
+        {
+          detached: true,
+          stdio: "ignore",
+        },
+      );
       child.unref();
-      setTimeout(() => void onQuit(), 200);
+      setTimeout(() => void onQuit(), 100);
       return { started: true, downloadedPath, message: "Replaced AppImage and relaunching..." };
     }
     if (/\.deb$/i.test(state.assetName) && state.installMode === "deb-linux") {
-      const safeDeb = downloadedPath.replace(/"/g, '\\"');
       const child = spawn(
         "/bin/bash",
         [
           "-c",
-          `sleep 0.6; pkexec dpkg -i "${safeDeb}" && setsid /opt/Pi-MCP/pi-mcp-mediator --no-sandbox >/dev/null 2>&1 < /dev/null &`,
+          'while kill -0 "$2" 2>/dev/null; do sleep 0.2; done; pkexec dpkg -i "$1" && setsid /opt/Pi-MCP/pi-mcp-mediator --no-sandbox >/dev/null 2>&1 < /dev/null &',
+          "_",
+          downloadedPath,
+          String(process.pid),
         ],
         { detached: true, stdio: "ignore", env: process.env },
       );

@@ -17,7 +17,7 @@ const DESTRUCTIVE_BASH_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     reason: "Recursive or forced file deletion (`rm -rf` / `rm -f`)",
   },
   {
-    pattern: /\bremove-item\b[^\n]*(-recurse|-force|\s-r\b|\s-f\b)/i,
+    pattern: /\b(remove-item|del|erase|rd|rmdir|ri)\b[^\n]*(-recurse|-force|\s-r\b|\s-f\b)/i,
     reason: "PowerShell recursive/forced removal (`Remove-Item`)",
   },
   {
@@ -131,7 +131,8 @@ function isInsideDir(targetPath: string, rootDir: string): boolean {
   const resRoot = path.resolve(rootDir);
   const t = process.platform === "win32" ? resTarget.toLowerCase() : resTarget;
   const r = process.platform === "win32" ? resRoot.toLowerCase() : resRoot;
-  return t === r || t.startsWith(r + path.sep);
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  return t === r || t.startsWith(prefix);
 }
 
 function resolveCandidate(rawPath: string, rootDir: string): string {
@@ -253,8 +254,34 @@ export function evaluateToolCall(
   }
 
   // turbo-guarded
-  if (toolName === "read" || toolName === "find" || toolName === "grep" || toolName === "screenshot") {
+  if (toolName === "read" || toolName === "find" || toolName === "grep") {
     return { action: "allow" };
+  }
+
+  if (toolName === "screenshot") {
+    const rawSavePath = typeof args.save_path === "string" ? args.save_path.trim() : "";
+    if (!rawSavePath) {
+      return { action: "allow" };
+    }
+    const target = resolveCandidate(rawSavePath, opts.rootDir);
+    if (isSensitivePath(target)) {
+      return {
+        action: "ask",
+        riskLevel: "destructive",
+        reason: "Modifying sensitive configuration or credential file",
+        summary: `screenshot: ${target}`,
+      };
+    }
+    if (isInsideDir(target, opts.rootDir) || isInsideAnyDir(target, opts.sessionAllowedDirs)) {
+      return { action: "allow" };
+    }
+    return {
+      action: "ask",
+      riskLevel: "destructive",
+      reason: "Writing outside the active workspace root",
+      summary: `screenshot: ${target}`,
+      allowScopeDir: path.dirname(target),
+    };
   }
 
   if (toolName === "write" || toolName === "edit") {
@@ -427,6 +454,22 @@ export class ApprovalManager {
       allowScopeDir: allowScopeDir?.trim() || undefined,
     });
     return true;
+  }
+
+  public cancelByAgent(agentId: string, reason = "Agent session cancelled."): number {
+    if (!agentId) return 0;
+    let cancelled = 0;
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.request.agentId !== agentId) continue;
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      entry.resolve({ approved: false, note: reason });
+      cancelled += 1;
+    }
+    if (cancelled > 0) {
+      this.onChange?.();
+    }
+    return cancelled;
   }
 
   public cancelAll(reason = "Pi-MCP Mediator stopped."): void {

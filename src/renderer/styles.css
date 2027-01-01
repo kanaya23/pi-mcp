@@ -3362,14 +3362,17 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 
 :root[data-ui-style="linux-tui"] .tab-header {
   order: 2;
-  height: 28px;
+  height: auto;
   min-height: 28px;
-  padding: 0 16px;
+  padding: 2px 16px;
   background: #14171A;
   border-top: 1px solid #23282E;
   border-bottom: none;
-  gap: 12px;
-  flex-wrap: nowrap;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 :root[data-ui-style="linux-tui"] .tab-bar {
@@ -3410,6 +3413,15 @@ button:focus-visible, input:focus-visible, summary:focus-visible {
 
 :root[data-ui-style="linux-tui"] .tab-actions {
   gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  :root[data-ui-style="linux-tui"] .search-input {
+    width: 150px;
+    max-width: 100%;
+  }
 }
 
 :root[data-ui-style="linux-tui"] .search-input,

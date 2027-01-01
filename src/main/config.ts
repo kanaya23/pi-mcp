@@ -373,7 +373,8 @@ export class Config {
     let saved: StoredCredentials = {};
     if (fs.existsSync(this.configPath)) {
       try {
-        saved = JSON.parse(fs.readFileSync(this.configPath, "utf-8")) as StoredCredentials;
+        const raw = JSON.parse(fs.readFileSync(this.configPath, "utf-8")) as unknown;
+        saved = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as StoredCredentials) : {};
       } catch {
         saved = {};
       }

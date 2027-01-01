@@ -4,7 +4,11 @@ import path from "node:path";
 import { Config } from "./config";
 
 const ACCESS_TOKEN_TTL = 60 * 60 * 24 * 7; // 7 days in seconds
+const REFRESH_TOKEN_TTL = 60 * 60 * 24 * 90; // 90 days in seconds
 const AUTH_CODE_TTL = 300; // 5 minutes in seconds
+const MAX_DYNAMIC_CLIENTS = 100;
+const MAX_REDIRECT_URIS_PER_CLIENT = 20;
+const MAX_REDIRECT_URI_LENGTH = 2048;
 
 interface OAuthClientRecord {
   client_id: string;
@@ -39,6 +43,7 @@ interface RefreshTokenRecord {
   client_id: string;
   scope: string;
   created_at: number;
+  expires_at?: number;
 }
 
 function nowSec(): number {
@@ -111,6 +116,15 @@ export class OAuthStore {
       }
     }
     this.accessTokens = pruned;
+    const prunedRefresh: Record<string, RefreshTokenRecord> = {};
+    for (const [k, v] of Object.entries(this.refreshTokens)) {
+      const exp =
+        v.expires_at ?? (v.created_at ? v.created_at + REFRESH_TOKEN_TTL : now + REFRESH_TOKEN_TTL);
+      if (exp > now) {
+        prunedRefresh[k] = v;
+      }
+    }
+    this.refreshTokens = prunedRefresh;
     const payload = {
       clients: this.clients,
       access_tokens: this.accessTokens,
@@ -153,10 +167,24 @@ export class OAuthStore {
     const clientId = `dcr-${crypto.randomBytes(12).toString("hex")}`;
     const authMethod = String(body.token_endpoint_auth_method || "none");
     const clientSecret = authMethod !== "none" ? crypto.randomBytes(24).toString("base64url") : "";
+    const rawUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+    const redirectUris: string[] = [];
+    for (const raw of rawUris) {
+      if (redirectUris.length >= MAX_REDIRECT_URIS_PER_CLIENT) break;
+      const uri = String(raw ?? "").trim();
+      if (!uri || uri.length > MAX_REDIRECT_URI_LENGTH) continue;
+      try {
+        // Validate URL syntax while allowing registered custom native schemes
+        new URL(uri);
+        redirectUris.push(uri);
+      } catch {
+        // skip malformed redirect URI
+      }
+    }
     const record: OAuthClientRecord = {
       client_id: clientId,
       client_name: String(body.client_name || "MCP Client").slice(0, 120),
-      redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [],
+      redirect_uris: redirectUris,
       grant_types: Array.isArray(body.grant_types)
         ? body.grant_types.map(String)
         : ["authorization_code", "refresh_token"],
@@ -167,6 +195,15 @@ export class OAuthStore {
     if (clientSecret) {
       record.client_secret = clientSecret;
       record.client_secret_expires_at = 0;
+    }
+    // Evict oldest non-static dynamic clients if at capacity
+    const dynamicEntries = Object.entries(this.clients).filter(([, c]) => !c.static);
+    if (dynamicEntries.length >= MAX_DYNAMIC_CLIENTS) {
+      dynamicEntries.sort((a, b) => (a[1].client_id_issued_at ?? 0) - (b[1].client_id_issued_at ?? 0));
+      const toEvict = dynamicEntries.length - MAX_DYNAMIC_CLIENTS + 1;
+      for (let i = 0; i < toEvict; i += 1) {
+        delete this.clients[dynamicEntries[i][0]];
+      }
     }
     this.clients[clientId] = record;
     this._save();
@@ -305,13 +342,59 @@ export class OAuthStore {
 </html>`;
   }
 
+  public validateAuthorizeRequest(
+    clientId: string,
+    redirectUri: string,
+    opts?: { codeChallenge?: string; codeChallengeMethod?: string; requirePkce?: boolean },
+  ): { ok: boolean; error?: string } {
+    const cid = (clientId ?? "").trim();
+    const client = cid ? this.clients[cid] : undefined;
+    if (!client) {
+      return { ok: false, error: "Unknown or unregistered client_id." };
+    }
+    const rawUri = (redirectUri ?? "").trim();
+    if (!rawUri || rawUri.length > MAX_REDIRECT_URI_LENGTH) {
+      return { ok: false, error: "Invalid or missing redirect_uri." };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUri);
+    } catch {
+      return { ok: false, error: "Malformed redirect_uri." };
+    }
+    const isStandardScheme = parsed.protocol === "http:" || parsed.protocol === "https:";
+    const matchesRegistered = client.redirect_uris.includes(rawUri);
+    if (client.redirect_uris.length > 0 && !matchesRegistered) {
+      return { ok: false, error: "redirect_uri does not match registered client redirect_uris." };
+    }
+    if (!isStandardScheme && !matchesRegistered) {
+      return { ok: false, error: `Unsupported redirect_uri scheme: ${parsed.protocol}` };
+    }
+    if (opts) {
+      const method = (opts.codeChallengeMethod ?? "").trim();
+      if (method && method !== "S256") {
+        return { ok: false, error: "Unsupported code_challenge_method; only S256 is supported." };
+      }
+      const requirePkce = opts.requirePkce ?? !client.static;
+      const challenge = (opts.codeChallenge ?? "").trim();
+      if (requirePkce && !challenge) {
+        return { ok: false, error: "Missing required PKCE code_challenge." };
+      }
+    }
+    return { ok: true };
+  }
+
   public issueAuthCode(params: Record<string, string>): string {
+    const method = (params.code_challenge_method ?? "").trim();
+    if (method && method !== "S256") {
+      throw new Error("Unsupported code_challenge_method; only S256 is supported.");
+    }
     const code = crypto.randomBytes(32).toString("base64url");
     this.authCodes[code] = {
       client_id: params.client_id ?? "",
       redirect_uri: params.redirect_uri ?? "",
       code_challenge: params.code_challenge ?? "",
-      code_challenge_method: params.code_challenge_method ?? "",
+      code_challenge_method: method,
       scope: params.scope || "mcp:tools",
       resource: params.resource ?? "",
       expires_at: nowSec() + AUTH_CODE_TTL,
@@ -320,7 +403,16 @@ export class OAuthStore {
   }
 
   public buildRedirectUrl(redirectUri: string, extraParams: Record<string, string>): string {
-    const url = new URL(redirectUri);
+    const rawUri = (redirectUri ?? "").trim();
+    if (!rawUri) {
+      throw new Error("Invalid redirect_uri: empty URL.");
+    }
+    let url: URL;
+    try {
+      url = new URL(rawUri);
+    } catch {
+      throw new Error(`Invalid redirect_uri: ${rawUri}`);
+    }
     for (const [k, v] of Object.entries(extraParams)) {
       if (v) {
         url.searchParams.append(k, v);
@@ -337,12 +429,15 @@ export class OAuthStore {
     const clientId = form.client_id || (basicAuth ? basicAuth[0] : "");
     const clientSecret = form.client_secret || (basicAuth ? basicAuth[1] : "");
 
-    const client = this.clients[clientId];
-    if (client && client.client_secret) {
-      if (!safeEqual(clientSecret, client.client_secret)) {
-        return [401, { error: "invalid_client", error_description: "Invalid client secret." }];
+    const verifyBoundClient = (boundClientId: string): [number, Record<string, unknown>] | null => {
+      const boundClient = boundClientId ? this.clients[boundClientId] : undefined;
+      if (boundClient && boundClient.client_secret) {
+        if (!safeEqual(clientSecret, boundClient.client_secret)) {
+          return [401, { error: "invalid_client", error_description: "Invalid client secret." }];
+        }
       }
-    }
+      return null;
+    };
 
     if (grantType === "authorization_code") {
       const code = form.code ?? "";
@@ -354,12 +449,19 @@ export class OAuthStore {
           { error: "invalid_grant", error_description: "Authorization code expired or invalid." },
         ];
       }
-      if (record.client_id && clientId && record.client_id !== clientId) {
+      if (record.client_id && record.client_id !== clientId) {
         return [400, { error: "invalid_grant", error_description: "Client ID mismatch." }];
       }
+      const boundClientId = record.client_id || clientId;
+      const authErr = verifyBoundClient(boundClientId);
+      if (authErr) return authErr;
+
       const redirectUri = form.redirect_uri ?? "";
-      if (record.redirect_uri && redirectUri && record.redirect_uri !== redirectUri) {
+      if (record.redirect_uri && record.redirect_uri !== redirectUri) {
         return [400, { error: "invalid_grant", error_description: "Redirect URI mismatch." }];
+      }
+      if (record.code_challenge_method && record.code_challenge_method !== "S256") {
+        return [400, { error: "invalid_grant", error_description: "Unsupported code_challenge_method." }];
       }
       if (record.code_challenge) {
         const verifier = form.code_verifier ?? "";
@@ -367,10 +469,7 @@ export class OAuthStore {
           return [400, { error: "invalid_grant", error_description: "PKCE verification failed." }];
         }
       }
-      return [
-        200,
-        this._mintTokens(record.client_id || clientId, record.scope),
-      ];
+      return [200, this._mintTokens(boundClientId, record.scope)];
     }
 
     if (grantType === "refresh_token") {
@@ -379,10 +478,28 @@ export class OAuthStore {
       if (!record) {
         return [400, { error: "invalid_grant", error_description: "Invalid refresh token." }];
       }
-      return [
-        200,
-        this._mintTokens(record.client_id || clientId, record.scope || "mcp:tools", rt),
-      ];
+      const exp =
+        record.expires_at ?? (record.created_at ? record.created_at + REFRESH_TOKEN_TTL : Infinity);
+      if (exp <= nowSec()) {
+        delete this.refreshTokens[rt];
+        this._save();
+        return [400, { error: "invalid_grant", error_description: "Refresh token expired." }];
+      }
+      if (record.client_id && record.client_id !== clientId) {
+        return [400, { error: "invalid_grant", error_description: "Client ID mismatch." }];
+      }
+      const boundClientId = record.client_id || clientId;
+      const authErr = verifyBoundClient(boundClientId);
+      if (authErr) return authErr;
+
+      return [200, this._mintTokens(boundClientId, record.scope || "mcp:tools", rt)];
+    }
+
+    const client = this.clients[clientId];
+    if (client && client.client_secret) {
+      if (!safeEqual(clientSecret, client.client_secret)) {
+        return [401, { error: "invalid_client", error_description: "Invalid client secret." }];
+      }
     }
 
     return [
@@ -408,6 +525,7 @@ export class OAuthStore {
       client_id: clientId,
       scope,
       created_at: now,
+      expires_at: now + REFRESH_TOKEN_TTL,
     };
     this._save();
     return {

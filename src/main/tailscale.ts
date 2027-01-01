@@ -144,6 +144,28 @@ export function parseTailscaleWhois(rawJson: string): TailscaleWhoisInfo | null 
   }
 }
 
+export function isTargetForLocalPort(target: string, localPort: number): boolean {
+  const trimmed = String(target || "").trim();
+  if (!trimmed || !Number.isInteger(localPort) || localPort < 1 || localPort > 65535) return false;
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed) === localPort;
+  }
+  const loopbackHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`);
+    const host = parsed.hostname.toLowerCase();
+    if (!loopbackHosts.has(host)) return false;
+    const portNum = parsed.port
+      ? Number(parsed.port)
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+    return portNum === localPort;
+  } catch {
+    return false;
+  }
+}
+
 export class TailscaleManager {
   private tsPath: string | null = null;
   private displacedTarget = "";
@@ -252,7 +274,7 @@ export class TailscaleManager {
     const handlers = await this._serveHandlers();
     for (const [hostport, target] of Object.entries(handlers)) {
       if (!hostport.endsWith(":443")) continue;
-      if (target.includes(String(localPort))) {
+      if (isTargetForLocalPort(target, localPort)) {
         await runTs(ts, ["funnel", `--https=${FUNNEL_PORT}`, "off"], 20_000);
         this.displacedTarget = "";
         return;
@@ -279,9 +301,15 @@ export class TailscaleManager {
     if (!this.displacedTarget) return;
     const ts = this._cli();
     const target = this.displacedTarget;
-    this.displacedTarget = "";
-    await runTs(ts, ["serve", "--bg", `--https=${FUNNEL_PORT}`, "--yes", target], 25_000);
+    const res = await runTs(ts, ["serve", "--bg", `--https=${FUNNEL_PORT}`, "--yes", target], 25_000);
+    if (res.code !== 0) {
+      console.error(
+        `[tailscale] Failed to restore :${FUNNEL_PORT} serve target (${target}): ${(res.stderr || res.stdout).trim() || `exit ${res.code}`}. Keeping :${BACKUP_PORT} backup active.`,
+      );
+      return;
+    }
     await runTs(ts, ["serve", `--https=${BACKUP_PORT}`, "off"], 20_000);
+    this.displacedTarget = "";
   }
 
   public async startFunnel(localPort: number): Promise<string> {

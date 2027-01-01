@@ -69,6 +69,10 @@ let cfTransferState: CloudflareTransferState = {
   error: "",
 };
 let cfGen = 0;
+let tunnelGen = 0;
+let shareGen = 0;
+let updateCheckGen = 0;
+let updateCheckTimer: NodeJS.Timeout | null = null;
 let cfRetryTimer: NodeJS.Timeout | null = null;
 let cfCountdownTimer: NodeJS.Timeout | null = null;
 let shareSession: ShareSessionState = {
@@ -244,6 +248,7 @@ async function startFunnelFlow(): Promise<MediatorState> {
     emitState();
     return buildState();
   }
+  const gen = ++tunnelGen;
   tunnelState = "starting";
   tunnelStatusNote = "Initializing tunnel...";
   tunnelError = "";
@@ -254,11 +259,12 @@ async function startFunnelFlow(): Promise<MediatorState> {
       config.port,
       config.tunnelProvider,
       (note) => {
+        if (gen !== tunnelGen) return;
         tunnelStatusNote = note;
         emitState();
       },
       (prov, code) => {
-        if (cleanupStarted || tunnelState !== "live") return;
+        if (gen !== tunnelGen || cleanupStarted || tunnelState !== "live") return;
         config.publicUrl = "";
         activeTunnelProvider = "";
         tunnelStatusNote = "";
@@ -268,12 +274,19 @@ async function startFunnelFlow(): Promise<MediatorState> {
       },
       { authToken: config.ngrokAuthToken, domain: config.ngrokDomain },
     );
+    if (gen !== tunnelGen) {
+      await tunnel.stop().catch(() => undefined);
+      return buildState();
+    }
     config.publicUrl = res.publicUrl;
     activeTunnelProvider = res.activeProvider;
     tunnelStatusNote = "";
     tunnelState = res.publicUrl ? "live" : "stopped";
     tunnelError = "";
   } catch (err: unknown) {
+    if (gen !== tunnelGen) {
+      return buildState();
+    }
     activeTunnelProvider = "";
     tunnelStatusNote = "";
     tunnelState = "error";
@@ -284,6 +297,7 @@ async function startFunnelFlow(): Promise<MediatorState> {
 }
 
 async function stopFunnelFlow(): Promise<MediatorState> {
+  tunnelGen += 1;
   if (tunnelState === "stopped" || tunnelState === "stopping") {
     return buildState();
   }
@@ -486,6 +500,7 @@ async function discoverTailnetDevices(): Promise<void> {
 }
 
 async function stopShareSessionFlow(): Promise<void> {
+  shareGen += 1;
   mcpServer.revokeEphemeralShareToken();
   if (mcpServer.getRemoteBindInfo("lan").ip) {
     await mcpServer.stopRemoteListener("lan");
@@ -503,7 +518,14 @@ async function stopShareSessionFlow(): Promise<void> {
 }
 
 async function startShareSessionFlow(transport: "lan" | "cloudflare"): Promise<void> {
+  const gen = ++shareGen;
   await stopShareSessionFlow();
+  // stopShareSessionFlow bumped shareGen; capture the new active generation for this start flow
+  const activeGen = ++shareGen;
+  if (gen + 2 !== activeGen) {
+    // Another stop/start raced during await stopShareSessionFlow()
+    return;
+  }
   const isPersistentLan = transport === "lan" && config.persistLanShare;
   const { token, expiresAt } = isPersistentLan
     ? { token: config.ensurePersistentLanToken(), expiresAt: 0 }
@@ -516,9 +538,19 @@ async function startShareSessionFlow(transport: "lan" | "cloudflare"): Promise<v
         throw new Error("No local Wi-Fi/Ethernet IPv4 address detected.");
       }
       const boundPort = await mcpServer.startRemoteListener(lanIp, "lan", config.port);
+      if (activeGen !== shareGen) {
+        await mcpServer.stopRemoteListener("lan").catch(() => undefined);
+        mcpServer.revokeEphemeralShareToken();
+        return;
+      }
       url = `http://${lanIp}:${boundPort}`;
     } else {
       const res = await shareTunnel.start(config.port, "cloudflare");
+      if (activeGen !== shareGen) {
+        await shareTunnel.stop().catch(() => undefined);
+        mcpServer.revokeEphemeralShareToken();
+        return;
+      }
       url = res.publicUrl;
       if (!url) {
         throw new Error("Cloudflared tunnel did not return a URL.");
@@ -535,6 +567,15 @@ async function startShareSessionFlow(transport: "lan" | "cloudflare"): Promise<v
       expiresAt,
     });
     const qrSvg = renderQrSvg(payload, 220);
+    if (activeGen !== shareGen) {
+      if (transport === "lan") {
+        await mcpServer.stopRemoteListener("lan").catch(() => undefined);
+      } else {
+        await shareTunnel.stop().catch(() => undefined);
+      }
+      mcpServer.revokeEphemeralShareToken();
+      return;
+    }
     shareSession = {
       active: true,
       transport,
@@ -545,6 +586,9 @@ async function startShareSessionFlow(transport: "lan" | "cloudflare"): Promise<v
       error: "",
     };
   } catch (err) {
+    if (activeGen !== shareGen) {
+      return;
+    }
     mcpServer.revokeEphemeralShareToken();
     shareSession = {
       active: false,
@@ -681,6 +725,10 @@ async function shutdownAndQuit(): Promise<void> {
   if (cleanupStarted) return;
   cleanupStarted = true;
   isQuitting = true;
+  if (updateCheckTimer) {
+    clearInterval(updateCheckTimer);
+    updateCheckTimer = null;
+  }
   try {
     await stopCloudflareTransfer();
   } catch {
@@ -783,7 +831,7 @@ function registerIpcHandlers(): void {
     const next: TunnelProvider = valid.includes(provider) ? provider : "auto";
     const changed = next !== config.tunnelProvider;
     config.setTunnelProvider(next);
-    if (changed && tunnelState === "live") {
+    if (changed && (tunnelState === "live" || tunnelState === "starting")) {
       await stopFunnelFlow();
       if (next !== "local") {
         void startFunnelFlow();
@@ -1098,18 +1146,34 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("pi:setUpdateChannel", async (_e, channel: UpdateChannel) => {
+    if (updateState.status === "downloading") {
+      return buildState();
+    }
     config.setUpdateChannel(channel);
+    const gen = ++updateCheckGen;
     updateState = { ...updateState, channel: config.updateChannel, status: "checking", error: "", message: "" };
     emitState();
-    updateState = await checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode);
+    const res = await checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode);
+    if (gen !== updateCheckGen || updateState.status === "downloading") {
+      return buildState();
+    }
+    updateState = res;
     emitState();
     return buildState();
   });
 
   ipcMain.handle("pi:checkForUpdates", async () => {
+    if (updateState.status === "downloading") {
+      return buildState();
+    }
+    const gen = ++updateCheckGen;
     updateState = { ...updateState, channel: config.updateChannel, status: "checking", error: "", message: "" };
     emitState();
-    updateState = await checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode);
+    const res = await checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode);
+    if (gen !== updateCheckGen || updateState.status === "downloading") {
+      return buildState();
+    }
+    updateState = res;
     emitState();
     return buildState();
   });
@@ -1191,10 +1255,18 @@ if (!gotLock) {
     } else if (config.persistLanShare) {
       void syncPersistentLanListener().then(() => emitState());
     }
-    void checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode).then((res) => {
-      updateState = res;
-      emitState();
-    });
+    const runBackgroundUpdateCheck = (): void => {
+      if (cleanupStarted || updateState.status === "downloading") return;
+      const gen = ++updateCheckGen;
+      void checkUpstreamUpdate(app.getVersion(), config.updateChannel, installMode).then((res) => {
+        if (cleanupStarted || gen !== updateCheckGen || updateState.status === "downloading") return;
+        updateState = res;
+        emitState();
+      });
+    };
+    runBackgroundUpdateCheck();
+    updateCheckTimer = setInterval(runBackgroundUpdateCheck, 6 * 60 * 60 * 1000);
+    updateCheckTimer.unref?.();
     createTray();
     createWindow();
 
