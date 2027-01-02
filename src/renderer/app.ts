@@ -805,7 +805,11 @@ function renderActivities(state: MediatorState): void {
     const existingBlocks = new Map<string, HTMLElement>();
     for (const child of Array.from(el.activityList.children)) {
       if (child instanceof HTMLElement && child.classList.contains("lt-cmd-block") && child.dataset.actId) {
-        existingBlocks.set(child.dataset.actId, child);
+        if (existingBlocks.has(child.dataset.actId)) {
+          child.remove();
+        } else {
+          existingBlocks.set(child.dataset.actId, child);
+        }
       } else {
         child.remove();
       }
@@ -813,11 +817,9 @@ function renderActivities(state: MediatorState): void {
 
     // Chronological order (oldest -> newest at bottom, like a real Linux terminal)
     const chronological = [...visible].reverse();
-    const desiredIds = new Set<string>();
     const desiredNodes: HTMLElement[] = [];
 
     for (const act of chronological) {
-      desiredIds.add(act.id);
       const sig = `${act.outcome}|${act.durationMs ?? ""}|${(act.detail || "").length}|${tuiCwd}`;
       const existing = existingBlocks.get(act.id);
       if (existing && existing.dataset.sig === sig) {
@@ -827,13 +829,15 @@ function renderActivities(state: MediatorState): void {
         }
         desiredNodes.push(existing);
       } else {
+        existing?.remove();
         desiredNodes.push(buildTuiCommandBlock(act, tuiCwd, sig));
       }
     }
 
-    for (const [id, node] of existingBlocks.entries()) {
-      if (!desiredIds.has(id)) {
-        node.remove();
+    const desiredSet = new Set<ChildNode>(desiredNodes);
+    for (const child of Array.from(el.activityList.children)) {
+      if (!desiredSet.has(child)) {
+        child.remove();
       }
     }
 
